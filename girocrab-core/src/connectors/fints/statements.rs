@@ -568,6 +568,7 @@ impl FinTsConnector {
                                 format!("fints:hkeka:{label}:{period}")
                             };
                             docs.push(crate::documents::RemoteDocument {
+                                delivered: String::new(),
                                 account_ref: label.to_string(),
                                 booking_external_id: None,
                                 // like MoneyMoney: the bank's file name, readable

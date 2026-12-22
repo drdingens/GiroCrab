@@ -909,6 +909,7 @@ impl PortalConnector {
                     remaining_budget = remaining_budget.saturating_sub(bytes.len());
                     let title = document_title(doc);
                     documents.push(RemoteDocument {
+                        delivered: String::new(),
                         account_ref: account_ref.to_string(),
                         booking_external_id: None,
                         doc_type: crate::documents::account_document_type(&title).into(),

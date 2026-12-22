@@ -207,6 +207,7 @@ pub fn to_remote_documents(
             .unwrap_or_default();
         let id = document_id(&d.link);
         out.push(RemoteDocument {
+            delivered: String::new(),
             account_ref: account_ref.to_string(),
             booking_external_id,
             title: format!("{} {code}", d.link.kind.title()),

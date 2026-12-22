@@ -60,6 +60,9 @@ pub struct MmRow {
     /// Source account in an export that holds several accounts
     /// ([`super::moneystats`]). Empty = the whole file is one account.
     pub(crate) source_account: String,
+    /// Own IBAN the export names for the row (Outbank's „Konto“); empty = unknown.
+    /// An import into an account with another IBAN is refused ([`check_own_iban`]).
+    pub(crate) own_iban: String,
     /// Parts of a split booking (database import, #877): the row is stored as a
     /// GiroCrab split booking. Empty = no split.
     pub splits: Vec<MmSplit>,
@@ -172,10 +175,21 @@ fn purpose_text(p: &str) -> String {
         .join(" ")
 }
 
-/// A SEPA end-to-end reference (first word); `NOTPROVIDED` counts as none.
+/// A SEPA end-to-end reference, whole (it can hold spaces, #3571); `NOTPROVIDED` counts
+/// as none.
 fn e2e_ref(s: &str) -> Option<&str> {
-    let s = s.split_whitespace().next()?;
-    (!s.eq_ignore_ascii_case("NOTPROVIDED")).then_some(s)
+    let s = s.trim();
+    (!s.is_empty() && !s.eq_ignore_ascii_case("NOTPROVIDED")).then_some(s)
+}
+
+/// Two end-to-end references of one payment: equal, or one is a single word an older
+/// import kept of the other ("Rechnung" of "Rechnung 101"); "Rechnung 101" and
+/// "Rechnung 102" are two payments (Codex 21.12.2026).
+fn refs_same(a: &str, b: &str) -> bool {
+    let first = |s: &str| s.split_whitespace().next().unwrap_or("").to_string();
+    a == b
+        || (!a.contains(char::is_whitespace) && first(b) == a)
+        || (!b.contains(char::is_whitespace) && first(a) == b)
 }
 
 /// The end-to-end reference inside a stored purpose (`EREF: …` from
@@ -184,6 +198,7 @@ fn e2e_in_purpose(p: &str) -> Option<&str> {
     let mut words = p.split_whitespace();
     while let Some(w) = words.next() {
         if w == "EREF:" {
+            // the purpose holds the reference as one word
             return e2e_ref(words.next()?);
         }
         if let Some(v) = w.strip_prefix("EREF+") {
@@ -478,6 +493,26 @@ pub fn parse_csv_export(text: &str) -> CoreResult<Vec<MmRow>> {
             }
         }
     }
+    // Outbank: „Konto“ is the own IBAN, „Nummer“ the counterparty's, „SEPA Referenz“
+    // the end-to-end reference. Rows dated after today are holds and stay out.
+    let is_outbank = ["konto", "nummer", "kategoriepfad"]
+        .iter()
+        .all(|n| headers.iter().any(|h| h == n));
+    let mut own_iban_column = None;
+    if is_outbank {
+        for (i, (header, field)) in headers.iter().zip(cols.iter_mut()).enumerate() {
+            match header.as_str() {
+                "konto" => {
+                    *field = None;
+                    own_iban_column = Some(i);
+                }
+                "nummer" => *field = Some(Field::Iban),
+                "separeferenz" => *field = Some(Field::EndToEnd),
+                _ => {}
+            }
+        }
+    }
+    let today = crate::dates::today_iso();
     let moneystats = super::moneystats::Layout::detect(&headers, &mut cols);
     let booking_text_columns =
         ["beschreibung", "transaktionstyp"].map(|name| headers.iter().position(|h| h == name));
@@ -506,6 +541,15 @@ pub fn parse_csv_export(text: &str) -> CoreResult<Vec<MmRow>> {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+            }
+            if is_outbank {
+                if row.booking_date > today {
+                    continue;
+                }
+                row.own_iban = own_iban_column
+                    .and_then(|i| r.get(i))
+                    .map(|v| normalize_iban(v))
+                    .unwrap_or_default();
             }
             if is_c24 {
                 row.booking_text = booking_text_columns
@@ -708,9 +752,22 @@ pub(crate) struct Existing {
     amount_cents: i64,
     currency: String,
     bare_bank_purpose: Option<String>,
+    /// A fetched booking with a name but no IBAN (card payments: comdirect sends the
+    /// merchant as name, Outbank's export leaves it empty and keeps it in the purpose):
+    /// its purpose, for [`match_row_without_counterparty`].
+    named_bank_purpose: Option<String>,
+    /// The purpose (without SEPA references) of a booking without IBAN, for
+    /// [`match_same_purpose`]; None when too short to tell bookings apart.
+    purpose_key: Option<String>,
     /// Counterparty IBAN and accent-free name, for [`match_folded_name`].
     iban_norm: String,
     name_fold: String,
+    /// The name's words folded and sorted: "隼 仲長" and "仲長 隼" (PayPal and Outbank
+    /// order a name differently).
+    name_words: String,
+    /// The purpose without SEPA references, folded: two purposes that say different
+    /// things keep a row and a booking apart ([`purposes_contradict`]).
+    purpose_fold: String,
     split_set: bool,
     /// A bank booking a switch of the fetch way marked (`mm-switch-…`).
     switched: bool,
@@ -732,7 +789,7 @@ pub(crate) fn load_existing(conn: &Connection, account_id: i64) -> CoreResult<Ve
                 import_fp, category_source, note, deleted_ms IS NOT NULL, external_id,
                 splits_ms != 0 OR EXISTS (SELECT 1 FROM transaction_splits s WHERE s.transaction_id = transactions.id),
                 external_id LIKE 'mm-%' AND external_id NOT LIKE 'mm-switch-%',
-                external_id LIKE 'mm-%' OR import_fp != '', end_to_end_id, currency
+                external_id LIKE 'mm-%' OR import_fp != '', end_to_end_id, booking_text, currency
          FROM transactions WHERE account_id = ?1
            AND NOT (deleted_ms IS NOT NULL
                     AND (external_id LIKE 'pending-%' OR external_id LIKE 'mm-switch-pending-hold-%'
@@ -746,6 +803,8 @@ pub(crate) fn load_existing(conn: &Connection, account_id: i64) -> CoreResult<Ve
         let external_id: String = r.get(10)?;
         let bare =
             !external_id.starts_with("mm-") && norm(&name).is_empty() && norm(&iban).is_empty();
+        let named_bank =
+            !external_id.starts_with("mm-") && !norm(&name).is_empty() && norm(&iban).is_empty();
         Ok(Existing {
             id: r.get(0)?,
             fp: if fp.is_empty() {
@@ -761,12 +820,28 @@ pub(crate) fn load_existing(conn: &Connection, account_id: i64) -> CoreResult<Ve
             category_source: r.get(7)?,
             note: r.get(8)?,
             deleted: r.get(9)?,
-            bare_bank_purpose: bare.then(|| fold(&purpose_without_refs(&purpose))),
+            // Some banks (apoBank) send the text of a booking without counterparty
+            // as booking text and leave the purpose empty.
+            bare_bank_purpose: bare.then(|| {
+                let text: String = if norm(&purpose).is_empty() {
+                    r.get(15).unwrap_or_default()
+                } else {
+                    purpose.clone()
+                };
+                fold(&purpose_without_refs(&text))
+            }),
+            named_bank_purpose: named_bank.then(|| fold(&purpose_without_refs(&purpose))),
+            purpose_key: norm(&iban)
+                .is_empty()
+                .then(|| fold(&purpose_without_refs(&purpose)))
+                .filter(|p| p.chars().count() >= PURPOSE_KEY_MIN),
             iban_norm: norm(&iban),
             name_fold: fold(&name),
+            name_words: name_words(&name),
+            purpose_fold: fold(&purpose_without_refs(&purpose)),
             booking_date: date.clone(),
             amount_cents: cents,
-            currency: r.get(15)?,
+            currency: r.get(16)?,
             split_set: r.get(11)?,
             switched: external_id.starts_with("mm-switch-"),
             imported: r.get::<_, bool>(12)?.then_some((date, cents)),
@@ -1288,7 +1363,10 @@ fn join_notes(notes: impl IntoIterator<Item = String>) -> String {
 ///    ignored unless both are missing, [`weak_key`]), in order,
 /// 3. rows without counterparty IBAN: same date, amount and name,
 /// 4. [`match_folded_name`],
-/// 5. [`match_bank_without_counterparty`].
+/// 5. [`match_bank_without_counterparty`],
+/// 6. [`match_row_without_counterparty`],
+/// 7. [`match_same_purpose`],
+/// 8. [`match_bare_without_purpose`].
 ///
 /// Marks the bookings it takes.
 fn match_unused<R: Borrow<MmRow>>(
@@ -1312,7 +1390,123 @@ fn match_unused<R: Borrow<MmRow>>(
     pass(&MmRow::named_fp, &|e| Some(e.named.clone()));
     match_folded_name(rows, existing, &mut out, used);
     match_bank_without_counterparty(rows, existing, &mut out, used);
+    match_row_without_counterparty(rows, existing, &mut out, used);
+    match_same_purpose(rows, existing, &mut out, used);
+    match_bare_without_purpose(rows, existing, &mut out, used);
     out
+}
+
+/// Shortest purpose [`match_same_purpose`] trusts on its own.
+const PURPOSE_KEY_MIN: usize = 10;
+
+/// Same date, amount and purpose (accents, case, spaces and punctuation aside),
+/// neither side with an IBAN, the names differing: Outbank shortens card
+/// merchants ("Apple" for the bank's "APPLE.COM/BILL", purpose "Apple.Com/Bill
+/// Itunes.Com" for "APPLE.COM/BILL ITUNES.COM"). As a multiset, like the
+/// fingerprint passes.
+pub(crate) fn match_same_purpose<R: Borrow<MmRow>>(
+    rows: &[R],
+    existing: &[Existing],
+    out: &mut [Option<usize>],
+    used: &mut [bool],
+) {
+    let key = |date: &str, cents: i64, p: &str| format!("{date}|{cents}|{p}");
+    match_by_key_if(
+        rows,
+        existing,
+        out,
+        used,
+        &|r| {
+            let p = fold(&purpose_without_refs(&r.purpose));
+            (norm(&r.iban).is_empty() && p.chars().count() >= PURPOSE_KEY_MIN)
+                .then(|| key(&r.booking_date, r.amount_cents, &p))
+        },
+        &|e| {
+            e.purpose_key
+                .as_deref()
+                .map(|p| key(&e.booking_date, e.amount_cents, p))
+        },
+        &|r, e| names_compatible(&r.name, e),
+    );
+}
+
+/// The row has no purpose and no IBAN, only a name, and the fetched booking has
+/// neither name nor IBAN: PayPal's top-ups from the bank or card, which Outbank
+/// names "Bank Account (direct debit)" and Enable Banking leaves without
+/// counterparty. Same date and amount.
+pub(crate) fn match_bare_without_purpose<R: Borrow<MmRow>>(
+    rows: &[R],
+    existing: &[Existing],
+    out: &mut [Option<usize>],
+    used: &mut [bool],
+) {
+    // As a multiset: two top-ups of 2,49 on one day are two rows and two bookings,
+    // and nothing on either side tells them apart.
+    let key = |date: &str, cents: i64| format!("{date}|{cents}");
+    match_by_key_if(
+        rows,
+        existing,
+        out,
+        used,
+        &|r| {
+            (norm(&r.iban).is_empty() && fold(&purpose_without_refs(&r.purpose)).is_empty())
+                .then(|| key(&r.booking_date, r.amount_cents))
+        },
+        &|e| {
+            e.bare_bank_purpose
+                .is_some()
+                .then(|| key(&e.booking_date, e.amount_cents))
+        },
+        // a row with a name only takes a booking whose text names it: a refund from a
+        // merchant is not the bank's nameless interest of the same amount
+        &|r, e| {
+            let n = fold(&r.name);
+            // Outbank names a PayPal top-up "Bank Account (direct debit)"
+            n.is_empty()
+                || n.starts_with("bankaccount")
+                || e.bare_bank_purpose
+                    .as_deref()
+                    .is_some_and(|p| n.chars().count() >= 3 && p.contains(&n))
+        },
+    );
+}
+
+/// The row has neither name nor IBAN, the fetched booking a name (comdirect card
+/// payments: "CCV*DE NOTENSTOLP" as name, Outbank only in the purpose
+/// "CCV*DE NOTENSTOLP, DEN BURG NL Karte Nr. …"). Same date and amount, the row's
+/// purpose starts with the booking's name and both purposes share a long start;
+/// only when exactly one booking fits.
+pub(crate) fn match_row_without_counterparty<R: Borrow<MmRow>>(
+    rows: &[R],
+    existing: &[Existing],
+    out: &mut [Option<usize>],
+    used: &mut [bool],
+) {
+    for (r, m) in rows.iter().zip(out.iter_mut()) {
+        if m.is_some() {
+            continue;
+        }
+        let row = r.borrow();
+        if !norm(&row.name).is_empty() || !norm(&row.iban).is_empty() {
+            continue;
+        }
+        let purpose = fold(&purpose_without_refs(&row.purpose));
+        let mut hits = existing.iter().enumerate().filter(|(j, e)| {
+            !used[*j]
+                && e.booking_date == row.booking_date
+                && e.amount_cents == row.amount_cents
+                && e.name_fold.chars().count() >= 3
+                && purpose.starts_with(&e.name_fold)
+                && e.named_bank_purpose
+                    .as_deref()
+                    .is_some_and(|p| p == purpose || purpose_cut_off(p, &purpose))
+                && !never_same(row, e)
+        });
+        if let (Some((j, _)), None) = (hits.next(), hits.next()) {
+            used[j] = true;
+            *m = Some(j);
+        }
+    }
 }
 
 /// Same date, amount and name apart from accents ("Müller" from the bank,
@@ -1320,6 +1514,25 @@ fn match_unused<R: Borrow<MmRow>>(
 /// without, or both the same). Pass 3 compares names exactly and only for
 /// rows without IBAN, so an accent or an IBAN on one side only kept them
 /// apart. In order, like the other passes.
+/// One name is the other cut off (a long foreign name: Outbank "… Luana Got", the
+/// bank "… Luana Gote"); the shorter one long enough not to be a common prefix.
+fn cut_name(a: &str, b: &str) -> bool {
+    const MIN: usize = 20;
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    short.chars().count() >= MIN && long.starts_with(short)
+}
+
+/// The words of a name, each [`fold`]ed, sorted and joined.
+fn name_words(name: &str) -> String {
+    let mut w: Vec<String> = name
+        .split_whitespace()
+        .map(fold)
+        .filter(|w| !w.is_empty())
+        .collect();
+    w.sort_unstable();
+    w.join(" ")
+}
+
 pub(crate) fn match_folded_name<R: Borrow<MmRow>>(
     rows: &[R],
     existing: &[Existing],
@@ -1335,11 +1548,14 @@ pub(crate) fn match_folded_name<R: Borrow<MmRow>>(
         if name.len() < 3 {
             continue;
         }
+        let words = name_words(&row.name);
         let hit = existing.iter().enumerate().position(|(j, e)| {
             !used[j]
                 && e.booking_date == row.booking_date
                 && e.amount_cents == row.amount_cents
-                && e.name_fold == name
+                && (e.name_fold == name
+                    || ((e.name_words == words || cut_name(&e.name_fold, &name))
+                        && !purposes_contradict(&row.purpose, e)))
                 && (iban.is_empty() || e.iban_norm.is_empty() || e.iban_norm == iban)
                 && !never_same(row, e)
         });
@@ -1389,6 +1605,19 @@ fn match_by_key<R: Borrow<MmRow>>(
     row_key: &dyn Fn(&MmRow) -> Option<String>,
     key: &dyn Fn(&Existing) -> Option<String>,
 ) {
+    match_by_key_if(rows, existing, out, used, row_key, key, &|_, _| true);
+}
+
+/// [`match_by_key`], taking only a booking `ok` accepts for the row.
+fn match_by_key_if<R: Borrow<MmRow>>(
+    rows: &[R],
+    existing: &[Existing],
+    out: &mut [Option<usize>],
+    used: &mut [bool],
+    row_key: &dyn Fn(&MmRow) -> Option<String>,
+    key: &dyn Fn(&Existing) -> Option<String>,
+    ok: &dyn Fn(&MmRow, &Existing) -> bool,
+) {
     let mut by_key: HashMap<String, std::collections::VecDeque<usize>> = HashMap::new();
     for (j, e) in existing.iter().enumerate().filter(|(j, _)| !used[*j]) {
         if let Some(k) = key(e) {
@@ -1404,7 +1633,9 @@ fn match_by_key<R: Borrow<MmRow>>(
         let Some(q) = by_key.get_mut(&k) else {
             continue;
         };
-        let hit = q.iter().position(|&j| !never_same(row, &existing[j]));
+        let hit = q
+            .iter()
+            .position(|&j| !never_same(row, &existing[j]) && ok(row, &existing[j]));
         if let Some(j) = hit.and_then(|at| q.remove(at)) {
             used[j] = true;
             out[i] = Some(j);
@@ -1416,7 +1647,7 @@ fn match_by_key<R: Borrow<MmRow>>(
 /// (#2884) and they differ: never the same booking, whatever else matches. The
 /// fingerprint leaves the currency out.
 fn never_same(r: &MmRow, e: &Existing) -> bool {
-    matches!((r.e2e(), e.e2e.as_deref()), (Some(a), Some(b)) if a != b)
+    matches!((r.e2e(), e.e2e.as_deref()), (Some(a), Some(b)) if !refs_same(a, b))
         || (!r.currency.is_empty()
             && !e.currency.is_empty()
             && !r.currency.eq_ignore_ascii_case(&e.currency))
@@ -1477,7 +1708,7 @@ pub(crate) fn match_bank_without_counterparty<R: Borrow<MmRow>>(
                 && days(&e.booking_date, &row.booking_date).is_some_and(|d| d <= 2)
                 && e.bare_bank_purpose.as_deref().is_some_and(|p| {
                     if nameless {
-                        !purpose.is_empty() && p == purpose
+                        !purpose.is_empty() && (p == purpose || cut_off_start(p, &purpose))
                     } else {
                         (name.len() >= 3 && p.contains(&name)) || purposes_alike(p, &purpose)
                     }
@@ -2600,10 +2831,15 @@ fn pick_twin(hits: &[Twin], purpose: &str, e2e: &str) -> TwinSearch {
     };
     let mut best: Vec<&Twin> = hits.iter().filter(|t| t.days == closest).collect();
     let interchangeable = |set: &[&Twin]| set.iter().all(|t| same_twin(set[0], t));
-    if let Some(e2e) = e2e_ref(e2e)
-        && best.iter().any(|t| e2e_ref(&t.e2e) == Some(e2e))
-    {
-        best.retain(|t| e2e_ref(&t.e2e) == Some(e2e));
+    if let Some(e2e) = e2e_ref(e2e) {
+        // a candidate naming another reference is another payment, even when it is the only one
+        best.retain(|t| e2e_ref(&t.e2e).is_none_or(|r| refs_same(r, e2e)));
+        if best.iter().any(|t| e2e_ref(&t.e2e).is_some()) {
+            best.retain(|t| e2e_ref(&t.e2e).is_some());
+        }
+        if best.is_empty() {
+            return TwinSearch::NoCandidate;
+        }
     }
     if !interchangeable(&best) && !purpose.is_empty() {
         best.retain(|t| {
@@ -2662,6 +2898,15 @@ fn purpose_without_refs(p: &str) -> String {
     out.join(" ")
 }
 
+/// `short` is the bank's `full` text cut off by the exporting app (Outbank keeps
+/// only the start of long texts): at least 24 characters, and all of them the
+/// start of `full`. Stricter than [`purposes_alike`], which also accepts two
+/// texts that only begin alike ("… Filiale A" / "… Filiale B", #1995).
+fn cut_off_start(full: &str, short: &str) -> bool {
+    const MIN: usize = 24;
+    short.chars().count() >= MIN && full.len() > short.len() && full.starts_with(short)
+}
+
 /// Purpose up to the first `EREF:` / `MREF:` / `CRED:` that [`MmRow::stored_purpose`]
 /// appends: they come last, and a value may have several words (a mandate).
 fn purpose_before_refs(p: &str) -> &str {
@@ -2681,6 +2926,46 @@ fn purpose_before_refs(p: &str) -> &str {
 fn purposes_alike(a: &str, b: &str) -> bool {
     const MIN: usize = 24;
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count() >= MIN
+}
+
+/// [`purposes_alike`] for the passes that match without any name on the row: one
+/// purpose is the other cut off, at least as long as the shared start there; differing
+/// ends ("… Filiale Berlin" / "… Filiale Hamburg") keep them apart.
+fn purpose_cut_off(a: &str, b: &str) -> bool {
+    const MIN: usize = 24;
+    let (short, long) = if a.chars().count() <= b.chars().count() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    short.chars().count() >= MIN && long.starts_with(short)
+}
+
+/// Two names that cannot be one counterparty: both present and neither contains the
+/// other nor do they share a word of three letters or more ("REWE" and "ALDI"; not
+/// "Apple" and "APPLE.COM/BILL").
+fn names_compatible(row_name: &str, e: &Existing) -> bool {
+    let a = fold(row_name);
+    let b = &e.name_fold;
+    if a.is_empty() || b.is_empty() || a.contains(b.as_str()) || b.contains(a.as_str()) {
+        return true;
+    }
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .map(fold)
+            .filter(|w| w.chars().count() >= 3)
+            .collect()
+    };
+    let theirs = words(&e.name_words);
+    words(row_name).iter().any(|w| theirs.contains(w))
+}
+
+/// Row and booking purposes both present and saying different things: neither is the
+/// other cut off ("Rechnung 17" and "Rechnung 18").
+fn purposes_contradict(row_purpose: &str, e: &Existing) -> bool {
+    let a = fold(&purpose_without_refs(row_purpose));
+    let b = e.purpose_fold.as_str();
+    !a.is_empty() && !b.is_empty() && !a.starts_with(b) && !b.starts_with(a.as_str())
 }
 
 /// Tax lines of the first account holder: the bank's short text and the full
@@ -2713,7 +2998,9 @@ const IMPORTED_BY_FP_SQL: &str = "SELECT id FROM transactions
        AND (?3 = '' OR currency = '' OR upper(currency) = upper(?3))
        AND deleted_ms IS NULL
        AND (?4 = '' OR trim(end_to_end_id) IN ('', ?4)
-            OR substr(trim(end_to_end_id), 1, length(?4) + 1) = ?4 || ' ')
+            OR (instr(?4, ' ') = 0 AND substr(trim(end_to_end_id), 1, length(?4) + 1) = ?4 || ' ')
+            OR (instr(trim(end_to_end_id), ' ') = 0
+                AND substr(?4, 1, length(trim(end_to_end_id)) + 1) = trim(end_to_end_id) || ' '))
      ORDER BY ?4 != '' AND trim(end_to_end_id) = '', id LIMIT 1";
 
 /// A FinTS/API booking arrives that was already imported from MoneyMoney:
@@ -2940,6 +3227,15 @@ fn merge_synced_twin_outcome(
     let Some((account_id, external_id, bank_iban, bank_text, currency)) = bank else {
         return Ok(TwinOutcome::NoCandidate);
     };
+    // the bank booking's own end-to-end reference keeps a row with another one apart
+    let bank_e2e: String = conn
+        .query_row(
+            "SELECT end_to_end_id FROM transactions WHERE id = ?1",
+            [bank_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
     let mm_id = match find_twin(
         conn,
         account_id,
@@ -2950,7 +3246,7 @@ fn merge_synced_twin_outcome(
         iban,
         name,
         purpose,
-        "",
+        &bank_e2e,
     )? {
         TwinSearch::Found(id) => id,
         TwinSearch::NoCandidate => return Ok(TwinOutcome::NoCandidate),
@@ -3124,6 +3420,45 @@ fn sample(r: &MmRow, i: i64, account_id: i64, merchants: &MerchantRules) -> Book
     b
 }
 
+/// Refuses a file whose rows name an own IBAN other than the target account's
+/// (an Outbank export of another account). Unknown on either side: no check.
+fn check_own_iban(conn: &Connection, rows: &[MmRow], target: Option<i64>) -> CoreResult<()> {
+    let Some(id) = target else { return Ok(()) };
+    // every own IBAN the file names, not only the first (a file of two accounts)
+    let mut owns: Vec<&str> = rows
+        .iter()
+        .map(|r| r.own_iban.as_str())
+        .filter(|i| !i.is_empty())
+        .collect();
+    owns.sort_unstable();
+    owns.dedup();
+    if owns.is_empty() {
+        return Ok(());
+    }
+    let account: String = conn
+        .query_row(
+            "SELECT iban FROM accounts WHERE id = ?1 AND deleted_ms IS NULL",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let account = normalize_iban(&account);
+    let Some(own) = owns.iter().find(|o| **o != account) else {
+        return Ok(());
+    };
+    if account.is_empty() {
+        return Ok(());
+    }
+    // by characters: a damaged IBAN may hold more than ASCII
+    let chars: Vec<char> = own.chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(4)..].iter().collect();
+    Err(CoreError::invalid(trf(
+        "Die Datei gehört zu einem anderen Konto (IBAN endet auf {0}). Es wurde nichts importiert.",
+        &[&tail],
+    )))
+}
+
 #[uniffi::export]
 impl Vault {
     /// Dry run: parses a MoneyMoney CSV/XML export and reports what an import
@@ -3139,6 +3474,7 @@ impl Vault {
         let db = self.db()?;
         let tx = db.unchecked_transaction()?;
         let rows = super::moneystats::select_account(&tx, rows, &file_name, target_account_id)?;
+        check_own_iban(&tx, &rows, target_account_id)?;
         // before the dry run, which may add a provisional archive account
         let suggested_account_id = suggest_account(&tx, &decode(&data), &rows, &file_name)?;
         // the samples look like the booking list: with the user's merchant changes (#1373)
@@ -3196,12 +3532,14 @@ impl Vault {
     ) -> Result<MoneyMoneyImportResult, CoreError> {
         let rows = {
             let db = self.db()?;
-            super::moneystats::select_account(
+            let rows = super::moneystats::select_account(
                 &db,
                 parse_export(&data)?,
                 &file_name,
                 target_account_id,
-            )?
+            )?;
+            check_own_iban(&db, &rows, target_account_id)?;
+            rows
         };
         if preserve_categories {
             let variants = case_variant_paths(&rows);
@@ -3270,6 +3608,94 @@ mod tests {
     const C24: &str = "Transaktionstyp;Buchungsdatum;Karteneinsatz;Betrag;Zahlungsempfänger;IBAN;BIC;Verwendungszweck;Beschreibung;Kontonummer;Kontoname;Kategorie;Unterkategorie;Bargeldabhebung\n\
 Kartenzahlung;01.01.2030;;-5,00;Bäcker;;;Brötchen;Kartenzahlung;123456;Pocket;Essen;Backwaren;Nein\n\
 Überweisung;02.01.2030;;100,00;Alice;DE02120300000000202051;;Erstattung;;123456;Pocket;Freizeit & Unterhaltung;Streaming & Pay TV;Nein\n";
+
+    // Made-up rows in the column order of an Outbank export.
+    const OUTBANK: &str = "#;Konto;Datum;Valuta;Betrag;Währung;Name;Nummer;Bank;Zweck;Hauptkategorie;Kategorie;Kategoriepfad;Tags;Notiz;Abweichender Zahlungsempfänger;Buchungsschlüssel;Buchungstext;Art der Zahlung;SEPA Referenz;Mandatsreferenz;Gläubiger ID\n\
+1;DE89370400440532013000;02.01.2026;02.01.2026;-850,00;EUR;Kreissparkasse Musterstadt;DE02120300000000202051;BYLADEM1001;Darlehen 123;Wohnen;Kredit;Wohnen/Kredit;;;;005;;;E2E-1;;\n\
+2;DE89370400440532013000;01.01.2099;01.01.2099;-1,00;EUR;Vorgemerkt;;;Vormerkung;;;;;;;005;;;;;\n";
+
+    #[test]
+    fn outbank_columns_are_mapped_and_future_rows_left_out() {
+        let rows = parse_export(OUTBANK.as_bytes()).unwrap();
+        assert_eq!(rows.len(), 1, "the row dated after today is a hold");
+        let r = &rows[0];
+        assert_eq!(
+            r.iban, "DE02120300000000202051",
+            "„Nummer“ is the counterparty"
+        );
+        assert_eq!(
+            r.own_iban, "DE89370400440532013000",
+            "„Konto“ is the own IBAN"
+        );
+        assert_eq!(r.end_to_end, "E2E-1");
+        assert_eq!(r.amount_cents, -85_000);
+    }
+
+    #[test]
+    fn an_outbank_export_with_a_second_account_further_down_is_refused() {
+        let (_dir, v) = vault();
+        let id = v
+            .create_offline_account("Giro".into(), AccountKind::Checking, "EUR".into(), 0)
+            .unwrap();
+        v.set_account_iban(id, "DE89370400440532013000".into())
+            .unwrap();
+        let two = format!(
+            "{OUTBANK}3;DE02120300000000202051;03.01.2026;03.01.2026;-5,00;EUR;Laden;;;Einkauf;;;;;;;005;;;;;\n"
+        );
+        let got = v.preview_moneymoney_import(two.into_bytes(), "x.csv".into(), Some(id));
+        assert!(
+            matches!(got, Err(CoreError::InvalidInput { .. })),
+            "got {got:?}"
+        );
+        // a damaged own IBAN with a non-ASCII letter: refused, not a panic
+        let bad = format!(
+            "{OUTBANK}3;DE02ä120;03.01.2026;03.01.2026;-5,00;EUR;Laden;;;Einkauf;;;;;;;005;;;;;\n"
+        );
+        let got = v.preview_moneymoney_import(bad.into_bytes(), "x.csv".into(), Some(id));
+        assert!(
+            matches!(got, Err(CoreError::InvalidInput { .. })),
+            "got {got:?}"
+        );
+    }
+
+    #[test]
+    fn an_outbank_export_of_another_account_is_refused() {
+        let (_dir, v) = vault();
+        let id = v
+            .create_offline_account("Giro".into(), AccountKind::Checking, "EUR".into(), 0)
+            .unwrap();
+        v.set_account_iban(id, "DE02120300000000202051".into())
+            .unwrap();
+        let got =
+            v.preview_moneymoney_import(OUTBANK.as_bytes().to_vec(), "x.csv".into(), Some(id));
+        assert!(
+            matches!(got, Err(CoreError::InvalidInput { .. })),
+            "got {got:?}"
+        );
+        let got = v.import_moneymoney_data(
+            OUTBANK.as_bytes().to_vec(),
+            "x.csv".into(),
+            Some(id),
+            false,
+            false,
+        );
+        assert!(
+            matches!(got, Err(CoreError::InvalidInput { .. })),
+            "got {got:?}"
+        );
+        v.set_account_iban(id, "DE89370400440532013000".into())
+            .unwrap();
+        let ok = v
+            .import_moneymoney_data(
+                OUTBANK.as_bytes().to_vec(),
+                "x.csv".into(),
+                Some(id),
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(ok.imported, 1);
+    }
 
     #[test]
     fn c24_reporter_fixture_preserves_all_category_pairs() {
@@ -4315,6 +4741,163 @@ Kartenzahlung;01.01.2030;;-5,00;Bäcker;;;Brötchen;Kartenzahlung;123456;Pocket;
             .collect()
     }
 
+    fn import_rows(v: &Vault, acc: i64, rows: &str) -> Vec<(String, Option<i64>)> {
+        let csv = format!("Datum;Name;Verwendungszweck;Betrag;Kategorie;Notiz\n{rows}");
+        v.import_moneymoney_data(csv.into_bytes(), "t.csv".into(), Some(acc), true, true)
+            .unwrap();
+        live(&v.db().unwrap(), acc)
+    }
+
+    /// Codex review 21.12.2026: the passes for rows without IBAN must not merge two
+    /// different bookings that only share date, amount and a similar text.
+    #[test]
+    fn same_purpose_with_other_merchant_stays_a_booking_of_its_own() {
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        named_bank_row(
+            &v.db().unwrap(),
+            acc,
+            "b-1",
+            "2026-12-10",
+            -2000,
+            "REWE",
+            "Kartenzahlung",
+        );
+        let rows = import_rows(&v, acc, "10.12.2026;ALDI;Kartenzahlung;-20,00;;\n");
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        // the same merchant shortened still matches
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        named_bank_row(
+            &v.db().unwrap(),
+            acc,
+            "b-1",
+            "2026-12-10",
+            -999,
+            "APPLE.COM/BILL",
+            "APPLE.COM/BILL ITUNES.COM",
+        );
+        let rows = import_rows(
+            &v,
+            acc,
+            "10.12.2026;Apple;Apple.Com/Bill Itunes.Com;-9,99;;\n",
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+    }
+
+    #[test]
+    fn a_named_refund_is_not_the_banks_nameless_booking() {
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        bank_row(
+            &v.db().unwrap(),
+            acc,
+            "b-1",
+            "2026-12-10",
+            2500,
+            "Zinsgutschrift",
+        );
+        let rows = import_rows(&v, acc, "10.12.2026;Musterladen;;25,00;;\n");
+        assert_eq!(rows.len(), 3, "{rows:?}");
+    }
+
+    #[test]
+    fn a_reordered_name_with_another_invoice_is_another_payment() {
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        named_bank_row(
+            &v.db().unwrap(),
+            acc,
+            "b-1",
+            "2026-12-10",
+            -5000,
+            "Max Müller",
+            "Rechnung 17",
+        );
+        let rows = import_rows(&v, acc, "10.12.2026;Müller Max;Rechnung 18;-50,00;;\n");
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        named_bank_row(
+            &v.db().unwrap(),
+            acc,
+            "b-1",
+            "2026-12-10",
+            -5000,
+            "Max Müller",
+            "Rechnung 17",
+        );
+        let rows = import_rows(&v, acc, "10.12.2026;Müller Max;Rechnung 17;-50,00;;\n");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+    }
+
+    #[test]
+    fn purposes_with_different_ends_are_not_cut_off() {
+        assert!(!super::purpose_cut_off(
+            "musterladenkartenzahlungfilialeberlin",
+            "musterladenkartenzahlungfilialehamburg"
+        ));
+        assert!(super::purpose_cut_off(
+            "musterladenkartenzahlungfiliale",
+            "musterladenkartenzahlungfilialehamburg"
+        ));
+    }
+
+    /// apoBank sends the text of a loan instalment as booking text, the purpose
+    /// empty; Outbank's export keeps only the start of that text.
+    #[test]
+    fn a_booking_text_cut_off_by_the_export_is_the_same_booking() {
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        let full = |n: &str| {
+            format!(
+                "Darlehensrate zu Kto {n} 250,00 EUR (Tilgung 120,00 EUR) Zinsen: 130,00 EUR Zinssatz: 1,50% Rate: 250,00 EUR"
+            )
+        };
+        let db = v.db().unwrap();
+        for (ext, n, cents) in [
+            ("fints-a", "1111111", -25000),
+            ("fints-b", "2222222", -25000),
+        ] {
+            db.execute(
+                "INSERT INTO transactions(account_id, external_id, booking_date, amount_cents, counterparty, purpose, booking_text)
+                 VALUES (?1, ?2, '2026-09-30', ?3, '', '', ?4)",
+                params![acc, ext, cents, full(n)],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let csv = |rows: &[&str]| {
+            format!(
+                "Datum;Name;Verwendungszweck;Betrag;Kategorie;Notiz\n{}\n",
+                rows.join("\n")
+            )
+            .into_bytes()
+        };
+        let cut = |n: &str| {
+            format!(
+                "30.09.2026;;Darlehensrate zu Kto {n} 250,00 EUR (Tilgung 120,00 EUR) Zinsen;-250,00;;"
+            )
+        };
+        let p = v
+            .preview_moneymoney_import(
+                csv(&[&cut("2222222"), &cut("1111111")]),
+                "t.csv".into(),
+                Some(acc),
+            )
+            .unwrap();
+        assert_eq!((p.new_bookings, p.duplicates_skipped_or_enriched), (0, 2));
+        // too short a start, or another loan's number: no match
+        let p = v
+            .preview_moneymoney_import(
+                csv(&["30.09.2026;;Darlehensrate;-250,00;;", &cut("3333333")]),
+                "t.csv".into(),
+                Some(acc),
+            )
+            .unwrap();
+        assert_eq!((p.new_bookings, p.duplicates_skipped_or_enriched), (2, 0));
+    }
+
     #[test]
     fn import_takes_a_fetched_booking_without_counterparty_as_the_same() {
         let (_dir, v) = vault();
@@ -4336,6 +4919,248 @@ Kartenzahlung;01.01.2030;;-5,00;Bäcker;;;Brötchen;Kartenzahlung;123456;Pocket;
         // the bank's booking stays and gets MoneyMoney's category
         assert_eq!(rows[1].0, "fints-1");
         assert!(rows[1].1.is_some(), "{rows:?}");
+    }
+
+    fn named_bank_row(
+        db: &Connection,
+        acc: i64,
+        ext: &str,
+        date: &str,
+        cents: i64,
+        name: &str,
+        purpose: &str,
+    ) {
+        db.execute(
+            "INSERT INTO transactions(account_id, external_id, booking_date, amount_cents, counterparty, purpose)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![acc, ext, date, cents, name, purpose],
+        )
+        .unwrap();
+    }
+
+    const CARD_BANK: &str =
+        "CCV*DE BEISPIEL, MUSTERDAM  NL Karte Nr. 1234 56XX XXXX 1234 Kartenzahlung";
+    const CARD_ROW: &str = "23.10.2026;;CCV*DE BEISPIEL, MUSTERDAM NL Karte Nr. 1234 56XX XXXX 1234 Kartenzahlung;-41,71;;\n";
+
+    #[test]
+    fn a_row_without_name_is_the_bank_booking_whose_name_starts_its_purpose() {
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        named_bank_row(
+            &v.db().unwrap(),
+            acc,
+            "fints-1",
+            "2026-10-23",
+            -4171,
+            "CCV*DE BEISPIEL",
+            CARD_BANK,
+        );
+        let csv = format!("Datum;Name;Verwendungszweck;Betrag;Kategorie;Notiz\n{CARD_ROW}");
+        v.import_moneymoney_data(csv.into_bytes(), "t.csv".into(), Some(acc), true, true)
+            .unwrap();
+        let rows = live(&v.db().unwrap(), acc);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1].0, "fints-1");
+    }
+
+    #[test]
+    fn a_shortened_merchant_with_the_same_purpose_is_the_bank_booking() {
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        {
+            let db = v.db().unwrap();
+            named_bank_row(
+                &db,
+                acc,
+                "fints-1",
+                "2026-11-26",
+                -999,
+                "APPLE.COM/BILL",
+                "APPLE.COM/BILL ITUNES.COM",
+            );
+            named_bank_row(
+                &db,
+                acc,
+                "fints-2",
+                "2026-11-26",
+                -999,
+                "APPLE.COM/BILL",
+                "APPLE.COM/BILL ITUNES.COM",
+            );
+        }
+        // two identical rows take the two bookings, a third stays new
+        let row = "26.11.2026;Apple;Apple.Com/Bill Itunes.Com;-9,99;;\n";
+        let csv = format!("Datum;Name;Verwendungszweck;Betrag;Kategorie;Notiz\n{row}{row}{row}");
+        v.import_moneymoney_data(csv.into_bytes(), "t.csv".into(), Some(acc), true, true)
+            .unwrap();
+        assert_eq!(live(&v.db().unwrap(), acc).len(), 4);
+    }
+
+    #[test]
+    fn a_long_name_cut_off_is_the_same() {
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        named_bank_row(
+            &v.db().unwrap(),
+            acc,
+            "fints-1",
+            "2026-02-25",
+            33050,
+            "SATO HANAKO BEISPIELCHO 1-22-33 MUSTERHAUS TEIL",
+            "AUSL.ZAHL. ORDER 4711 BIC:XXXXJPJTXXX",
+        );
+        let csv = "Datum;Name;Verwendungszweck;Betrag;Kategorie;Notiz\n25.02.2026;Sato Hanako Beispielcho1-22-33 Musterhaus Tei;Ausl.Zahl. Order 4711;330,50;;\n";
+        v.import_moneymoney_data(
+            csv.as_bytes().to_vec(),
+            "t.csv".into(),
+            Some(acc),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(live(&v.db().unwrap(), acc).len(), 2);
+    }
+
+    #[test]
+    fn a_name_in_another_word_order_is_the_same() {
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        named_bank_row(
+            &v.db().unwrap(),
+            acc,
+            "pp-1",
+            "2026-10-31",
+            7291,
+            "Erika Beispiel",
+            "Gebühr -4,60 EUR",
+        );
+        let csv = "Datum;Name;Verwendungszweck;Betrag;Kategorie;Notiz\n31.10.2026;Beispiel Erika;;72,91;;\n";
+        v.import_moneymoney_data(
+            csv.as_bytes().to_vec(),
+            "t.csv".into(),
+            Some(acc),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(live(&v.db().unwrap(), acc).len(), 2);
+    }
+
+    #[test]
+    fn a_top_up_without_purpose_is_the_bare_bank_booking() {
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        bank_row(
+            &v.db().unwrap(),
+            acc,
+            "eb-1",
+            "2026-12-13",
+            2570,
+            "Muster* Membership",
+        );
+        let csv = "Datum;Name;Verwendungszweck;Betrag;Kategorie;Notiz\n13.12.2026;Bank Account (direct debit);;25,70;;\n";
+        v.import_moneymoney_data(
+            csv.as_bytes().to_vec(),
+            "t.csv".into(),
+            Some(acc),
+            true,
+            true,
+        )
+        .unwrap();
+        let rows = live(&v.db().unwrap(), acc);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1].0, "eb-1");
+    }
+
+    #[test]
+    fn two_equal_top_ups_on_one_day_are_the_two_bare_bank_bookings() {
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        {
+            let db = v.db().unwrap();
+            bank_row(&db, acc, "eb-1", "2026-12-07", 249, "Film Abo");
+            bank_row(&db, acc, "eb-2", "2026-12-07", 249, "Musik Abo");
+        }
+        let row = "07.12.2026;Bank Account (direct debit);;2,49;;\n";
+        let csv = format!("Datum;Name;Verwendungszweck;Betrag;Kategorie;Notiz\n{row}{row}");
+        v.import_moneymoney_data(csv.into_bytes(), "t.csv".into(), Some(acc), true, true)
+            .unwrap();
+        assert_eq!(live(&v.db().unwrap(), acc).len(), 3);
+    }
+
+    #[test]
+    fn a_target_account_takes_only_the_rows_of_its_currency() {
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        let csv = "Datum;Name;Verwendungszweck;Betrag;Währung;Kategorie;Notiz\n\
+                   02.09.2026;Laden;Einkauf eins;-5,00;EUR;;\n\
+                   03.09.2026;Shop;Purchase two;-7,00;USD;;\n";
+        v.import_moneymoney_data(
+            csv.as_bytes().to_vec(),
+            "t.csv".into(),
+            Some(acc),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(live(&v.db().unwrap(), acc).len(), 2);
+        let only_usd = "Datum;Name;Verwendungszweck;Betrag;Währung;Kategorie;Notiz\n03.09.2026;Shop;Purchase two;-7,00;USD;;\n";
+        // a file with no row in the account's currency is imported as it is (#2884)
+        v.import_moneymoney_data(
+            only_usd.as_bytes().to_vec(),
+            "t.csv".into(),
+            Some(acc),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(live(&v.db().unwrap(), acc).len(), 3);
+        // a row without a currency does not make the named foreign ones fall out (Codex 21.12.2026)
+        let mixed = "Datum;Name;Verwendungszweck;Betrag;Währung;Kategorie;Notiz\n\
+                     04.09.2026;Shop;Purchase three;-8,00;USD;;\n\
+                     05.09.2026;Store;Purchase four;-9,00;GBP;;\n\
+                     06.09.2026;Kiosk;Ohne Währung;-1,00;;;\n";
+        v.import_moneymoney_data(
+            mixed.as_bytes().to_vec(),
+            "t.csv".into(),
+            Some(acc),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(live(&v.db().unwrap(), acc).len(), 6);
+    }
+
+    #[test]
+    fn a_row_without_name_takes_one_of_two_identical_bank_bookings() {
+        // the purposes are the same: one row is one of the two bookings, the other stays
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        {
+            let db = v.db().unwrap();
+            named_bank_row(
+                &db,
+                acc,
+                "fints-1",
+                "2026-10-23",
+                -4171,
+                "CCV*DE BEISPIEL",
+                CARD_BANK,
+            );
+            named_bank_row(
+                &db,
+                acc,
+                "fints-2",
+                "2026-10-23",
+                -4171,
+                "CCV*DE BEISPIEL",
+                CARD_BANK,
+            );
+        }
+        let csv = format!("Datum;Name;Verwendungszweck;Betrag;Kategorie;Notiz\n{CARD_ROW}");
+        v.import_moneymoney_data(csv.into_bytes(), "t.csv".into(), Some(acc), true, true)
+            .unwrap();
+        assert_eq!(live(&v.db().unwrap(), acc).len(), 3);
     }
 
     #[test]
@@ -4565,9 +5390,26 @@ Kartenzahlung;01.01.2030;;-5,00;Bäcker;;;Brötchen;Kartenzahlung;123456;Pocket;
             pick_twin(&months, &fold("EREF+E-2 SVWZ+Februar"), "E-2"),
             TwinSearch::Found(2)
         ));
+        // rows that each name another reference are other payments (Codex 21.12.2026)
         assert!(matches!(
             pick_twin(&months, "", "E-3"),
-            TwinSearch::Ambiguous
+            TwinSearch::NoCandidate
+        ));
+        let one = [named(1, "Vereinsbeitrag", "E-100")];
+        assert!(matches!(
+            pick_twin(&one, "", "E-101"),
+            TwinSearch::NoCandidate
+        ));
+        let invoices = [named(1, "Zahlung", "Rechnung 101")];
+        assert!(matches!(
+            pick_twin(&invoices, "", "Rechnung 102"),
+            TwinSearch::NoCandidate
+        ));
+        // an older import kept the first word only
+        let old = [named(1, "Zahlung", "Rechnung")];
+        assert!(matches!(
+            pick_twin(&old, "", "Rechnung 102"),
+            TwinSearch::Found(1)
         ));
         let same = [named(1, "Beitrag", "E-1"), named(2, "Beitrag", "E-2")];
         assert!(matches!(pick_twin(&same, "", "E-2"), TwinSearch::Found(2)));

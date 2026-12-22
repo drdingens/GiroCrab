@@ -2251,6 +2251,7 @@ fn extract_documents(
         covered.insert(row.id.clone());
         return Ok((
             vec![RemoteDocument {
+                delivered: String::new(),
                 account_ref,
                 booking_external_id: None,
                 doc_type,
@@ -2341,6 +2342,7 @@ fn extract_documents(
         let source_url = broker_documents::content_source_url("spk-postfach", "", &data);
         let doc_type = account_document_type(&title).into();
         out.push(RemoteDocument {
+            delivered: String::new(),
             account_ref,
             booking_external_id: None,
             doc_type,

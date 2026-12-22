@@ -4368,8 +4368,9 @@ fn check_account(
     // every MoneyMoney row matched once (multiset): exact fingerprint, plus a
     // bank booking without counterparty the import took as the same booking
     use super::moneymoney_import::{
-        held_back, load_existing, match_bank_without_counterparty, match_by_fingerprint,
-        match_folded_name, source_matches,
+        held_back, load_existing, match_bank_without_counterparty, match_bare_without_purpose,
+        match_by_fingerprint, match_folded_name, match_row_without_counterparty,
+        match_same_purpose, source_matches,
     };
     let existing = load_existing(conn, account_id)?;
     let rows = &*held_back(&r.rows, held);
@@ -4386,6 +4387,9 @@ fn check_account(
     let (mut matched, mut used) = match_by_fingerprint(&remaining, &existing, held_here);
     match_folded_name(&remaining, &existing, &mut matched, &mut used);
     match_bank_without_counterparty(&remaining, &existing, &mut matched, &mut used);
+    match_row_without_counterparty(&remaining, &existing, &mut matched, &mut used);
+    match_same_purpose(&remaining, &existing, &mut matched, &mut used);
+    match_bare_without_purpose(&remaining, &existing, &mut matched, &mut used);
     let matched = matched
         .into_iter()
         .flatten()

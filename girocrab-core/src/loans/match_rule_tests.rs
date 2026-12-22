@@ -151,7 +151,59 @@ fn a_payment_several_loans_match_stays_open() {
         .unwrap();
     assert!(links(&v).is_empty());
     assert_eq!(balance(&v, manual).0, -8_400_00);
+    // the editor's preview counts them as saving does: not at all (Codex 21.12.2026)
+    let preview = v
+        .preview_manual_loan(
+            Some(manual),
+            setup("2026-07-01", 8_400_00, None, "Kreditvertrag"),
+            10,
+        )
+        .unwrap();
+    assert_eq!(preview.status.payment_count, 0);
     // the user decides by hand
     v.set_booking_loan(rates[0], Some(id)).unwrap();
     assert_eq!(links(&v), vec![(rates[0], id, false)]);
+}
+
+/// Codex review 21.12.2026: removing a split from a booking an offline or bank loan's
+/// expression matches relinks it without asking for the manual loan setup it has not.
+#[test]
+fn removing_a_split_relinks_to_an_offline_loan_without_an_error() {
+    let (v, _d) = temp_vault();
+    let (_, rates, _) = seed(&v);
+    let id = offline(&v);
+    let part = |amount_cents| crate::models::TransactionSplitInput {
+        uuid: None,
+        category_id: None,
+        amount_cents,
+        note: String::new(),
+    };
+    v.set_transaction_splits(rates[0], vec![part(-200_00), part(-100_00)])
+        .unwrap();
+    v.set_loan_match_expr(id, "Kreditvertrag".into()).unwrap();
+    v.replace_split_with_category(rates[0], None).unwrap();
+    assert!(links(&v).contains(&(rates[0], id, true)));
+}
+
+/// Codex review 21.12.2026: an expression cleared on the other device takes its links away here.
+#[test]
+fn a_cleared_expression_from_the_other_device_unlinks_here() {
+    let (a, pa) = temp_vault();
+    let (_, rates, _) = seed(&a);
+    let ida = offline(&a);
+    a.set_loan_match_expr(ida, "Kreditvertrag".into()).unwrap();
+    set_stamp(&a, ida, 100);
+    assert_eq!(links(&a).len(), rates.len());
+    let (b, pb) = temp_vault();
+    merge(&b, &pa);
+    let idb: i64 = b
+        .db()
+        .unwrap()
+        .query_row("SELECT account_id FROM loan_match_rules", [], |r| r.get(0))
+        .unwrap();
+    b.set_loan_match_expr(idb, String::new()).unwrap();
+    set_stamp(&b, idb, 200);
+    merge(&a, &pb);
+    assert_eq!(row(&a, ida), Some((String::new(), 200)));
+    assert!(links(&a).is_empty(), "{:?}", links(&a));
 }

@@ -364,6 +364,15 @@ pub struct FinTsConnector {
     /// TAN medium name entered by the user (e.g. Postbank BestSign `SO:Gerät`);
     /// wins over the HKTAB lookup.
     tan_medium_override: String,
+    /// GroupBanking: names of several active TAN media seen in this login while the user
+    /// chose none; the login then ends with the error `TANMEDIUM` (names, one per line).
+    tan_media_seen: Vec<String>,
+    /// GroupBanking: the app asks for the TAN media list (`fints.ask_tan_media.<id>` = "1",
+    /// set after a 9370 without a medium): HKTAB goes out in the authenticated dialog.
+    ask_tan_media: bool,
+    /// GroupBanking: accounts the app leaves out of this fetch because their own interval
+    /// is not due yet (`fints.skip_accounts.<id>`: account labels, one per line).
+    skip_accounts: std::collections::HashSet<String>,
     /// TAN method code the user chose for this login (`fints.tan_function.<id>`, #2047);
     /// empty = automatic.
     tan_function_override: String,
@@ -488,6 +497,9 @@ impl FinTsConnector {
             upd: Vec::new(),
             transferring: false,
             tan_medium_override: String::new(),
+            tan_media_seen: Vec::new(),
+            ask_tan_media: false,
+            skip_accounts: Default::default(),
             tan_function_override: String::new(),
             partial_statements: false,
             truncated_statements: false,
@@ -714,6 +726,16 @@ impl BankConnector for FinTsConnector {
                     self.tan_medium_override.clone()
                 };
         }
+        self.ask_tan_media = ctx
+            .setting_or(&format!("fints.ask_tan_media.{}", ctx.connection_id), "")
+            .trim()
+            == "1";
+        self.skip_accounts = ctx
+            .setting_or(&format!("fints.skip_accounts.{}", ctx.connection_id), "")
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
         self.tan_function_override = ctx
             .setting_or(&tan_function_key(ctx.connection_id), "")
             .trim()
@@ -942,6 +964,10 @@ impl BankConnector for FinTsConnector {
                     && splits.iter().any(|s| s.cash == o && s.depot == *label)
             };
             if only.is_some_and(|o| o != label && !with_cash(o)) {
+                continue;
+            }
+            // GroupBanking: not due yet by the app's per-account interval
+            if only.is_none() && self.skip_accounts.contains(label) {
                 continue;
             }
             let allowed = |tx: &str| upd.as_ref().is_none_or(|u| u.allows(tx));
@@ -1274,7 +1300,7 @@ impl BankConnector for FinTsConnector {
             // orders: orders placed elsewhere show up, and the bank's order id is kept for later.
             if kind == AccountKind::Checking && self.bank_supports("HKCSB") && allowed("HKCSB") {
                 match self.scheduled_transfers(ctx, acc, label).await {
-                    Ok((orders, unreadable)) => {
+                    Ok((orders, unreadable, ended)) => {
                         ok_any = true;
                         if unreadable > 0 {
                             let of = unreadable + orders.len();
@@ -1284,8 +1310,16 @@ impl BankConnector for FinTsConnector {
                             );
                             errors.push(trf("{0}: Terminüberweisungen – {1}", &[&label, &what]));
                         }
+                        if !ended {
+                            let what =
+                                tr("Die Bank lieferte die Terminüberweisungen nicht vollständig.");
+                            errors.push(trf("{0}: Terminüberweisungen – {1}", &[&label, &what]));
+                        }
                         result.scheduled_transfers.extend(orders);
-                        result.scheduled_transfers_fetched.push(label.clone());
+                        // only a complete list settles the orders missing from it (#3660)
+                        if unreadable == 0 && ended {
+                            result.scheduled_transfers_fetched.push(label.clone());
+                        }
                     }
                     Err(e) if scheduled::refused_for_this_dialog(&e) => {
                         let said = match &e {

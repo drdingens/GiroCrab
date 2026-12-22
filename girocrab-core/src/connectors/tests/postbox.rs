@@ -29,6 +29,7 @@ fn connection(v: &Vault, connector: &str) -> i64 {
 
 fn doc(account_ref: &str, id: &str) -> RemoteDocument {
     RemoteDocument {
+        delivered: String::new(),
         account_ref: account_ref.into(),
         booking_external_id: None,
         title: format!("Dokument {id}"),

@@ -827,6 +827,7 @@ impl BankConnector for Fin4uConnector {
                         continue;
                     }
                     out.documents.push(crate::documents::RemoteDocument {
+                        delivered: String::new(),
                         account_ref: account.external_ref.clone(),
                         booking_external_id: None,
                         title: d.label.clone(),

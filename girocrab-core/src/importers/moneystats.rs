@@ -72,6 +72,49 @@ pub(super) fn select_account(
     file_name: &str,
     target: Option<i64>,
 ) -> CoreResult<Vec<MmRow>> {
+    let rows = select_source_account(conn, rows, file_name, target)?;
+    only_target_currency(conn, rows, target)
+}
+
+/// A file with several currencies (Outbank's PayPal export holds EUR, USD, GBP, …
+/// of one account): into a target account only the rows of its currency, so the
+/// same file can be imported into each currency account in turn.
+fn only_target_currency(
+    conn: &Connection,
+    rows: Vec<MmRow>,
+    target: Option<i64>,
+) -> CoreResult<Vec<MmRow>> {
+    let Some(id) = target else { return Ok(rows) };
+    let Some(currency) = conn
+        .query_row(
+            "SELECT currency FROM accounts WHERE id = ?1 AND deleted_ms IS NULL",
+            [id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(rows);
+    };
+    let named = |r: &MmRow| r.currency.eq_ignore_ascii_case(&currency);
+    // A file with no row naming the account's currency is imported as it is (#2884): its
+    // bookings keep their currency and never match the bank's. A row without a currency
+    // does not count as one in the account's: it would let the named rows fall out
+    // (Codex 21.12.2026).
+    if !rows.iter().any(named) {
+        return Ok(rows);
+    }
+    Ok(rows
+        .into_iter()
+        .filter(|r| r.currency.is_empty() || named(r))
+        .collect())
+}
+
+fn select_source_account(
+    conn: &Connection,
+    rows: Vec<MmRow>,
+    file_name: &str,
+    target: Option<i64>,
+) -> CoreResult<Vec<MmRow>> {
     let mut names: Vec<&str> = rows.iter().map(|r| r.source_account.as_str()).collect();
     names.sort_unstable();
     names.dedup();

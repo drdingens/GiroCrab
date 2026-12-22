@@ -1007,6 +1007,7 @@ fn statement_document(
     bytes: Vec<u8>,
 ) -> crate::documents::RemoteDocument {
     crate::documents::RemoteDocument {
+        delivered: String::new(),
         account_ref: card.into(),
         booking_external_id: None,
         title: crate::i18n::trf("Kontoauszug {0}", &[&date]),

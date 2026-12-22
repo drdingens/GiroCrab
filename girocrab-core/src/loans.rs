@@ -31,12 +31,14 @@ mod history;
 #[cfg(test)]
 mod link_tests;
 mod plan;
+pub(crate) mod rate_match;
+pub use rate_match::{LoanPayment, LoanPaymentHistory};
 #[cfg(test)]
 mod plan_tests;
 pub use history::LoanPaymentMonth;
 pub use plan::{
-    LoanExtraPayment, LoanFollowUp, LoanRepaymentChange, LoanSchedule, LoanScheduleInput,
-    LoanSchedulePeriod, loan_schedule_for,
+    LoanExtraPayment, LoanFollowUp, LoanRatePeriod, LoanRepaymentChange, LoanSchedule,
+    LoanScheduleInput, LoanSchedulePeriod, loan_schedule_for,
 };
 
 pub(crate) const LOAN_SCHEMA: &str = "
@@ -192,7 +194,7 @@ fn validate(setup: &LoanSetup) -> CoreResult<LoanSetup> {
     })
 }
 
-/// Interest on `balance` over `days` at `ppm` p.a. (actual/365), rounded.
+/// Interest on `balance` over `days` at `ppm` p.a. (actual/365), rounded. Used by the plan.
 fn interest(balance: i64, ppm: i64, days: i64) -> i64 {
     if balance <= 0 || ppm <= 0 || days <= 0 {
         return 0;
@@ -200,6 +202,39 @@ fn interest(balance: i64, ppm: i64, days: i64) -> i64 {
     let num = balance as i128 * ppm as i128 * days as i128;
     let den = 1_000_000i128 * 365;
     ((num + den / 2) / den) as i64
+}
+
+/// Interest of the months from the one after `from` up to the one of `to`, each due month at
+/// the rate valid in it and a twelfth of a year, like the bank's monthly statement. A rate
+/// booked in the first days of a month counts for the month before (`due_month`).
+fn interest_between(
+    balance: i64,
+    current: i64,
+    periods: &[LoanRatePeriod],
+    from: &str,
+    to: &str,
+) -> i64 {
+    let (Some(a), Some(b)) = (rate_match::due_month(from), rate_match::due_month(to)) else {
+        return 0;
+    };
+    if balance <= 0 {
+        return 0;
+    }
+    let mut total = 0;
+    let (mut y, mut m) = a;
+    while (y, m) < b {
+        m += 1;
+        if m == 13 {
+            y += 1;
+            m = 1;
+        }
+        let ppm = plan::rate_on(periods, Some(current), &format!("{y:04}-{m:02}-01")).unwrap_or(0);
+        if ppm > 0 {
+            let den = 1_000_000i128 * 12;
+            total += ((balance as i128 * ppm as i128 + den / 2) / den) as i64;
+        }
+    }
+    total
 }
 
 /// Monthly payments of `payment` still needed to clear `balance`.
@@ -232,7 +267,11 @@ fn months_left(balance: i64, payment: i64, ppm: i64) -> Option<u32> {
 
 /// Pure balance computation. `bookings` are (booking_date, amount_cents) of
 /// the linked bookings as seen from the paying account (debit = negative).
-pub(crate) fn compute_status(setup: &LoanSetup, bookings: &[(String, i64)]) -> LoanStatus {
+pub(crate) fn compute_status(
+    setup: &LoanSetup,
+    periods: &[LoanRatePeriod],
+    bookings: &[(String, i64)],
+) -> LoanStatus {
     let ppm = setup.interest_rate_ppm.unwrap_or(0);
     let mut events: Vec<(Date, &str, i64)> = Vec::new();
     let mut before = 0u32;
@@ -251,12 +290,11 @@ pub(crate) fn compute_status(setup: &LoanSetup, bookings: &[(String, i64)]) -> L
         ..Default::default()
     };
     let mut balance = setup.anchor_balance_cents;
-    let mut last = anchor;
-    for (date, raw, payment) in events {
-        let days = last.map_or(0, |l| crate::dates::days_between(l, date));
-        let int = interest(balance, ppm, days);
+    let mut last = anchor.map(|_| setup.anchor_date.as_str());
+    for (_, raw, payment) in events {
+        let int = last.map_or(0, |l| interest_between(balance, ppm, periods, l, raw));
         balance = balance + int - payment;
-        last = Some(date);
+        last = Some(raw);
         st.payment_count += 1;
         st.paid_cents += payment;
         st.interest_cents += int;
@@ -369,7 +407,11 @@ fn linked_bookings(conn: &Connection, loan_id: i64) -> CoreResult<Vec<(String, i
 /// Writes the computed balance of a manual loan to its account row.
 fn refresh(conn: &Connection, loan_id: i64) -> CoreResult<LoanStatus> {
     let setup = require_setup(conn, loan_id)?;
-    let st = compute_status(&setup, &linked_bookings(conn, loan_id)?);
+    let st = compute_status(
+        &setup,
+        &rate_match::periods(conn, loan_id)?,
+        &linked_bookings(conn, loan_id)?,
+    );
     conn.execute(
         "UPDATE accounts SET balance_cents = ?1, balance_date = ?2 WHERE id = ?3",
         params![-st.remaining_cents, st.as_of_date, loan_id],
@@ -405,7 +447,7 @@ pub(crate) fn manual_loan_balance_on(
         .into_iter()
         .filter(|(d, _)| d.as_str() <= date)
         .collect();
-    let st = compute_status(&setup, &bookings);
+    let st = compute_status(&setup, &rate_match::periods(conn, account_id)?, &bookings);
     Ok(Some(Some((-st.remaining_cents, st.as_of_date))))
 }
 
@@ -433,11 +475,12 @@ pub(crate) fn manual_loan_balances(
     };
     // ordered by booking date: the rates up to a day are a prefix
     let bookings = linked_bookings(conn, account_id)?;
+    let periods = rate_match::periods(conn, account_id)?;
     Ok(dates
         .iter()
         .map(|day| {
             let n = bookings.partition_point(|(d, _)| d.as_str() <= day.as_str());
-            -compute_status(&setup, &bookings[..n]).remaining_cents
+            -compute_status(&setup, &periods, &bookings[..n]).remaining_cents
         })
         .collect())
 }
@@ -524,10 +567,37 @@ pub(crate) fn apply_loan_rules_for(conn: &Connection, transaction_id: i64) -> Co
     if !has_table(conn, "main", "loan_terms")? {
         return Ok(());
     }
+    // only a manual loan's balance comes from its links; an offline or bank loan has no setup
     for loan in link_by_rules(conn, Some(transaction_id))? {
-        refresh(conn, loan)?;
+        if is_manual_loan(conn, loan)? {
+            refresh(conn, loan)?;
+        }
     }
     Ok(())
+}
+
+/// The compiled expressions of the active bank and offline loans, with their currency.
+fn other_loan_exprs(conn: &Connection) -> CoreResult<Vec<(SearchExpr, String)>> {
+    if !has_table(conn, "main", "loan_match_rules")? {
+        return Ok(Vec::new());
+    }
+    let mut st = conn.prepare(
+        "SELECT r.match_expr, a.currency FROM loan_match_rules r JOIN accounts a ON a.id = r.account_id
+          WHERE r.match_expr != '' AND a.kind = 'loan' AND a.archived_unix IS NULL
+            AND a.deleted_ms IS NULL AND r.account_id NOT IN (SELECT account_id FROM loan_terms)",
+    )?;
+    let rows: Vec<(String, String)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(e, curr)| {
+            compile_expr(&rate_match::effective(&e))
+                .ok()
+                .flatten()
+                .map(|x| (x, curr))
+        })
+        .collect())
 }
 
 /// Links the unlinked candidates (`only`: just that booking) to the loan whose search expression
@@ -554,9 +624,11 @@ fn link_by_rules(conn: &Connection, only: Option<i64>) -> CoreResult<Vec<i64>> {
         let rows: Vec<(i64, String, String, bool)> = st
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
-        // A stored expression that no longer parses links nothing.
+        // A stored expression that no longer parses links nothing. In a bank or offline loan's, a
+        // bare loan number matches as a whole number (GroupBanking).
         rows.into_iter()
             .filter_map(|(id, e, curr, manual)| {
+                let e = if manual { e } else { rate_match::effective(&e) };
                 compile_expr(&e)
                     .ok()
                     .flatten()
@@ -596,6 +668,7 @@ fn link_by_rules(conn: &Connection, only: Option<i64>) -> CoreResult<Vec<i64>> {
 pub(crate) fn merge_attached(conn: &Connection, acc_map: &HashMap<i64, i64>) -> CoreResult<()> {
     conditions::merge_attached(conn, acc_map)?;
     match_rule::merge_attached(conn, acc_map)?;
+    rate_match::merge_attached(conn, acc_map)?;
     if !has_table(conn, "other", "loan_terms")? || !has_table(conn, "other", "loan_links")? {
         return Ok(());
     }
@@ -832,7 +905,11 @@ impl Vault {
         let mut out = Vec::new();
         for id in manual_loan_ids(&db)? {
             let setup = require_setup(&db, id)?;
-            let status = compute_status(&setup, &linked_bookings(&db, id)?);
+            let status = compute_status(
+                &setup,
+                &rate_match::periods(&db, id)?,
+                &linked_bookings(&db, id)?,
+            );
             out.push(ManualLoan {
                 account_id: id,
                 setup,
@@ -906,10 +983,16 @@ impl Vault {
         };
         let mut ids = HashSet::new();
         if let Some(expr) = &expr {
+            // a booking a bank or offline loan's expression also matches stays open when saved
+            // (`link_by_rules`): the preview leaves it out too (Codex 21.12.2026)
+            let others = other_loan_exprs(&db)?;
             for (c, excluded_from, currency) in candidates(&db, false, None)? {
                 if (excluded_from.is_none() || excluded_from != account_id)
                     && same_currency(&currency, &loan_currency)
                     && c.matches_expr(expr)
+                    && !others
+                        .iter()
+                        .any(|(e, curr)| same_currency(&currency, curr) && c.matches_expr(e))
                 {
                     ids.insert(c.id);
                 }
@@ -1018,7 +1101,14 @@ impl Vault {
             }
         }
         Ok(LoanPreview {
-            status: compute_status(&setup, &pairs),
+            status: compute_status(
+                &setup,
+                &match account_id {
+                    Some(id) => rate_match::periods(&db, id)?,
+                    None => Vec::new(),
+                },
+                &pairs,
+            ),
             matches,
             match_count: pairs.len() as u32,
         })

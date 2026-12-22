@@ -690,6 +690,8 @@ fn is_trade_kind(kind_text: &str) -> bool {
         "dividende",
         "dividend",
         "ausschüttung",
+        // a tax on a fund that paid nothing out (#3575), often without a trade word (#3661)
+        "vorabpauschale",
     ]
     .iter()
     .any(|k| kind_text.contains(k))
@@ -2477,6 +2479,7 @@ impl BankConnector for TradeRepublicConnector {
                     // storing looks it up and links only a receipt that has none yet.
                     if known_item {
                         out.documents.push(crate::documents::RemoteDocument {
+                            delivered: String::new(),
                             account_ref: "tr:cash".into(),
                             booking_external_id: Some(item_id.clone()),
                             title: String::new(),
@@ -2524,6 +2527,7 @@ impl BankConnector for TradeRepublicConnector {
                     let stable = url.split('?').next().unwrap_or(&url).to_string();
 
                     out.documents.push(crate::documents::RemoteDocument {
+                        delivered: String::new(),
                         account_ref: account_ref.into(),
                         booking_external_id: Some(item_id.clone()),
                         title: format!("{doc_title} – {}", candidate.title),
@@ -3066,6 +3070,7 @@ mod tests {
             accounts: vec![cash],
             transactions: vec![transaction],
             documents: vec![crate::documents::RemoteDocument {
+                delivered: String::new(),
                 account_ref: account_ref.into(),
                 booking_external_id: Some(candidate.id),
                 doc_type: doc_type.into(),
@@ -3248,6 +3253,53 @@ mod tests {
             .transaction;
         assert_eq!(div.direction, SecurityDirection::Dividend);
         assert_eq!((div.value_cents, div.taxes_cents), (1_050, 50));
+    }
+
+    #[test]
+    fn a_vorabpauschale_without_a_trade_word_is_stored_as_a_tax() {
+        use super::super::store_fetch;
+        use crate::{models::ConnectorKind, vault::Vault};
+        // the whole path (#3661): the filter of the timeline pass, the detail screen, the stored row
+        let kind_text = "vorabpauschale steuer msci world";
+        assert!(is_trade_kind(kind_text), "the timeline pass drops the row");
+        let st = trade_security(&row(kind_text, -50), &detail(json!([]))).unwrap();
+
+        let dir = crate::test_support::TempDir::new("girocrab-tr-vorabpauschale");
+        let v = Vault::open(
+            dir.join("v.db").to_string_lossy().into_owned(),
+            vec![7u8; 32],
+        )
+        .unwrap();
+        let kind = ConnectorKind::TradeRepublic;
+        let conn = v
+            .add_bank_connection(kind, String::new(), "login".into())
+            .unwrap();
+        let fetch = FetchResult {
+            accounts: vec![RemoteAccount {
+                external_ref: DEPOT_REF.into(),
+                name: "Depot".into(),
+                kind: AccountKind::Brokerage,
+                currency: "EUR".into(),
+                owner: String::new(),
+                iban: String::new(),
+                account_number: String::new(),
+                balance_cents: 0,
+                balance_date: "2026-11-05".into(),
+            }],
+            security_transactions: vec![st],
+            ..Default::default()
+        };
+        store_fetch(&v, kind, conn, fetch).unwrap();
+        let stored: (String, i64, String) = v
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT direction, value_cents, isin FROM security_transactions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, ("tax".into(), 50, "US0378331005".into()));
     }
 
     #[test]

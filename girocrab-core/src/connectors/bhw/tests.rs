@@ -495,6 +495,7 @@ fn unplaced_mailbox_pdfs_move_to_the_contract_their_text_names() {
     ]}))
     .unwrap();
     let pdf = |id: &str| RemoteDocument {
+        delivered: String::new(),
         account_ref: String::new(),
         booking_external_id: None,
         title: "Jahreskontoauszug".into(),
@@ -618,6 +619,7 @@ fn letters_naming_the_whole_contract_reach_the_bausparvertrag() {
     ]}))
     .unwrap();
     let pdf = |id: &str, account_ref: &str, bytes: &str| RemoteDocument {
+        delivered: String::new(),
         account_ref: account_ref.into(),
         booking_external_id: None,
         title: "Brief".into(),

@@ -222,7 +222,8 @@ impl ComdirectConnector {
         .ok()?;
         let mut entries = listed.items;
         entries.retain(|d| {
-            let date = postbox_date(d);
+            // the window is about delivery: a report delivered in it counts, whatever its date
+            let date = delivery_date(d);
             d["mimeType"].as_str().unwrap_or("application/pdf") == "application/pdf"
                 && !d["advertisement"].as_bool().unwrap_or(false)
                 && (date.is_empty() || date.as_str() >= since)
@@ -278,6 +279,7 @@ pub(crate) fn postbox_stub(d: &Value) -> Option<crate::documents::RemoteDocument
     let date = postbox_date(d);
     let name = d["name"].as_str().unwrap_or("Postbox-Dokument").to_string();
     Some(crate::documents::RemoteDocument {
+        delivered: delivery_date(d),
         account_ref: String::new(),
         booking_external_id: None,
         title: name.clone(),
@@ -290,14 +292,61 @@ pub(crate) fn postbox_stub(d: &Value) -> Option<crate::documents::RemoteDocument
     })
 }
 
-/// Creation date (`YYYY-MM-DD`) of a PostBox entry, empty if unknown.
+/// Date (`YYYY-MM-DD`) of a PostBox entry, empty if unknown: the reporting date a title names
+/// ("Finanzreport Nr. 11 per 01.12.2026"), else the day comdirect delivered it (`dateCreation`),
+/// which for a Finanzreport is days later and may fall into the next month or year.
 fn postbox_date(d: &Value) -> String {
+    d["name"]
+        .as_str()
+        .and_then(date_named_in_title)
+        .unwrap_or_else(|| delivery_date(d))
+}
+
+/// The day comdirect delivered a PostBox entry (`YYYY-MM-DD`), empty if unknown.
+fn delivery_date(d: &Value) -> String {
     d["dateCreation"]
         .as_str()
         .unwrap_or("")
         .chars()
         .take(10)
         .collect()
+}
+
+/// `per DD.MM.YYYY` in a PostBox title as `YYYY-MM-DD`, if it is a real date.
+fn date_named_in_title(title: &str) -> Option<String> {
+    let mut from = 0;
+    while let Some(i) = title[from..].find("per ") {
+        let rest = &title[from + i + 4..];
+        from += i + 4;
+        // "per" as a word of its own ("Super 01.01.2020" names no date)
+        if title[..from - 4]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let candidate: String = rest.chars().take(10).collect();
+        // no further digit after the year ("01.12.20260")
+        if rest.chars().nth(10).is_some_and(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let parts: Vec<&str> = candidate.split('.').collect();
+        if let [d, m, y] = parts.as_slice()
+            && d.len() == 2
+            && m.len() == 2
+            && y.len() == 4
+            && [d, m, y]
+                .iter()
+                .all(|p| p.chars().all(|c| c.is_ascii_digit()))
+        {
+            let iso = format!("{y}-{m}-{d}");
+            if crate::dates::parse_iso(&iso).is_some() {
+                return Some(iso);
+            }
+        }
+    }
+    None
 }
 
 impl Default for ComdirectConnector {
@@ -1416,6 +1465,79 @@ mod tests {
         assert_eq!(
             merchant("Beispielladen Musterstadt comdirect Visa-Debitkarte 12:34:56, Ref 1"),
             None
+        );
+    }
+
+    #[test]
+    fn a_postbox_title_with_a_reporting_date_dates_the_document() {
+        let entry = |name: &str| serde_json::json!({"documentId": "D1", "name": name, "dateCreation": "2026-12-07T10:15:00+01:00"});
+        let report = crate::connectors::comdirect::postbox_stub(&entry(
+            "Finanzreport Nr. 11 per 01.12.2026",
+        ))
+        .unwrap();
+        assert_eq!(report.date, "2026-12-01");
+        assert_eq!(
+            report.file_name,
+            "2026-12-01_Finanzreport_Nr._11_per_01.12.2026.pdf"
+        );
+        // a report for the year's end delivered in January keeps its year
+        assert_eq!(
+            crate::connectors::comdirect::postbox_stub(&entry(
+                "Finanzreport Nr. 12 per 31.12.2025"
+            ))
+            .unwrap()
+            .date,
+            "2025-12-31"
+        );
+        // no or no valid date in the title: the day of delivery
+        assert_eq!(
+            crate::connectors::comdirect::postbox_stub(&entry("Information zu Ihrem Konto"))
+                .unwrap()
+                .date,
+            "2026-12-07"
+        );
+        assert_eq!(
+            crate::connectors::comdirect::postbox_stub(&entry("Abrechnung per 31.02.2026"))
+                .unwrap()
+                .date,
+            "2026-12-07"
+        );
+        assert_eq!(
+            crate::connectors::comdirect::postbox_stub(&entry("Super 01.01.2020"))
+                .unwrap()
+                .date,
+            "2026-12-07"
+        );
+        assert_eq!(
+            crate::connectors::comdirect::postbox_stub(&entry("Ausweis Super 01.01.2020"))
+                .unwrap()
+                .date,
+            "2026-12-07"
+        );
+        assert_eq!(
+            crate::connectors::comdirect::postbox_stub(&entry("Abrechnung per 01.12.20260"))
+                .unwrap()
+                .date,
+            "2026-12-07"
+        );
+        assert_eq!(
+            crate::connectors::comdirect::postbox_stub(&entry("Abrechnung (per 30.11.2026)"))
+                .unwrap()
+                .date,
+            "2026-11-30"
+        );
+        // the day it came stays known: it decides whether it arrives unread (Codex 21.12.2026)
+        assert_eq!(
+            crate::connectors::comdirect::postbox_stub(&entry("Abrechnung (per 30.11.2026)"))
+                .unwrap()
+                .delivered,
+            "2026-12-07"
+        );
+        assert_eq!(
+            crate::connectors::comdirect::postbox_stub(&entry("Kapital per Ende"))
+                .unwrap()
+                .date,
+            "2026-12-07"
         );
     }
 }

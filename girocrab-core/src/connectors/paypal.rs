@@ -336,6 +336,28 @@ impl BankConnector for PayPalConnector {
                         .or(info["transaction_note"].as_str())
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| items.join(", "));
+                    // GroupBanking: net = gross + fee (the fee is negative), what actually
+                    // moves the balance; the fee is named behind the purpose, as the NVP path does.
+                    let gross =
+                        json_number_to_cents(&info["transaction_amount"]["value"]).unwrap_or(0);
+                    // a fee in another currency cannot be added to the amount
+                    let fee_currency = info["fee_amount"]["currency_code"].as_str().unwrap_or(&cur);
+                    let fee = if fee_currency.eq_ignore_ascii_case(&cur) {
+                        json_number_to_cents(&info["fee_amount"]["value"]).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let purpose = if fee != 0 {
+                        let f = crate::money::format_cents(fee, cur.clone());
+                        if purpose.is_empty() {
+                            format!("Gebühr {f}")
+                        } else {
+                            format!("{purpose} · Gebühr {f}")
+                        }
+                    } else {
+                        purpose
+                    };
+                    let code = info["transaction_event_code"].as_str().unwrap_or_default();
                     out.transactions.push(RemoteTransaction {
                         account_ref: format!("paypal:{cur}"),
                         external_id: info["transaction_id"]
@@ -344,16 +366,12 @@ impl BankConnector for PayPalConnector {
                             .to_string(),
                         booking_date: date.clone(),
                         value_date: date,
-                        amount_cents: json_number_to_cents(&info["transaction_amount"]["value"])
-                            .unwrap_or(0),
+                        amount_cents: gross + fee,
                         currency: cur,
                         counterparty: name,
                         counterparty_iban: String::new(),
                         purpose,
-                        booking_text: info["transaction_event_code"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_string(),
+                        booking_text: event_label(code),
                         ..Default::default()
                     });
                 }
@@ -368,6 +386,34 @@ impl BankConnector for PayPalConnector {
         retain_known(&mut out);
         Ok(out)
     }
+}
+
+/// GroupBanking: German name of a transaction event code (T-code) by its
+/// group, so a booking without a counterparty (a transfer to the bank account)
+/// still says what it is. Unknown groups keep the code.
+fn event_label(code: &str) -> String {
+    // single codes that do not fit their group's name
+    let single = match code {
+        "T1105" | "T1110" | "T1111" => Some("Einbehalt oder Freigabe"),
+        "T1201" | "T1202" | "T1205" => Some("Erstattung oder Rückbuchung"),
+        _ => None,
+    };
+    if let Some(label) = single {
+        return label.to_string();
+    }
+    let label = match code.get(..3).unwrap_or("") {
+        "T00" => "Zahlung",
+        "T01" => "PayPal-Gebühr",
+        "T02" => "Währungsumrechnung",
+        "T03" => "Übertrag vom Bankkonto",
+        "T04" => "Übertrag auf das Bankkonto",
+        "T05" | "T06" | "T07" => "Kartenvorgang",
+        "T11" => "Erstattung oder Rückbuchung",
+        "T12" => "Korrektur",
+        "T15" | "T21" => "Einbehalt oder Freigabe",
+        _ => return code.to_string(),
+    };
+    label.to_string()
 }
 
 fn since_date(ctx: &ConnectContext) -> Date {

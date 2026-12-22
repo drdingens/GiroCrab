@@ -382,6 +382,9 @@ fn english(de: &str) -> Option<&'static str> {
         "Die Bank lieferte die Terminüberweisungen nicht vollständig (zu viele Seiten)." => {
             "The bank did not return the scheduled transfers completely (too many pages)."
         }
+        "Die Bank lieferte die Terminüberweisungen nicht vollständig." => {
+            "The bank did not return the scheduled transfers completely."
+        }
         "{0}: Terminüberweisungen – Die Bank hat diesen Abruf nicht freigegeben ({1}). Die gespeicherten Terminüberweisungen bleiben unverändert." => {
             "{0}: scheduled transfers – The bank did not allow this request ({1}). The stored scheduled transfers stay as they are."
         }
@@ -1752,6 +1755,80 @@ fn english(de: &str) -> Option<&'static str> {
         "Bitpanda: Zu einer Depotposition fehlen die Stammdaten. Der gespeicherte Stand des Depots bleibt." => {
             "Bitpanda: The master data of a depot position is missing. The stored state of the depot stays."
         }
+        // ------------------------------------------------------------ connectors/sumup.rs
+        "SumUp: Unvollständige Daten in der Antwort. Es wurden keine Daten übernommen." => {
+            "SumUp: Incomplete data in the response. No data was taken over."
+        }
+        "SumUp-Gebühr" => "SumUp fee",
+        "SumUp: Der API-Schlüssel ist ungültig oder wurde widerrufen. Bitte unter me.sumup.com › Einstellungen › Für Entwickler › API-Schlüssel prüfen." => {
+            "SumUp: The API key is invalid or was revoked. Please check it at me.sumup.com › Settings › For developers › API keys."
+        }
+        "SumUp: Der Schlüssel darf diese Daten nicht lesen." => {
+            "SumUp: The key may not read this data."
+        }
+        "SumUp: Die API antwortet nicht (HTTP {0}). Bitte später erneut versuchen." => {
+            "SumUp: The API does not respond (HTTP {0}). Please try again later."
+        }
+        "SumUp: Unerwartete Antwort der API (HTTP {0})." => {
+            "SumUp: Unexpected API response (HTTP {0})."
+        }
+        "SumUp: Die Liste wurde nicht vollständig geliefert. Bitte den Abruf erneut starten." => {
+            "SumUp: The list was not delivered completely. Please start the sync again."
+        }
+        "SumUp: API-Schlüssel erforderlich." => "SumUp: API key required.",
+        "SumUp: Bitte den geheimen API-Schlüssel verwenden (beginnt mit „sup_sk_“). Ein öffentlicher Schlüssel („sup_pk_“) kann keine Umsätze lesen." => {
+            "SumUp: Please use the secret API key (starts with “sup_sk_”). A public key (“sup_pk_”) cannot read transactions."
+        }
+        "SumUp: Abzüge der Art „{0}“ sind nicht übernommen. Der Kontostand kann deshalb abweichen." => {
+            "SumUp: Deductions of type “{0}” were not taken over. The balance may therefore differ."
+        }
+        "SumUp API (eigener API-Schlüssel)" => "SumUp API (own API key)",
+        "SumUp: Kartenzahlungen, Erstattungen, Gebühren und Auszahlungen. API-Schlüssel unter me.sumup.com › Einstellungen › Für Entwickler › API-Schlüssel anlegen. SumUp kennt keinen Schlüssel nur zum Lesen; die App sendet nur lesende Abfragen." => {
+            "SumUp: card payments, refunds, fees and payouts. Create an API key at me.sumup.com › Settings › For developers › API keys. SumUp has no read-only key; the app only sends reading requests."
+        }
+        // ------------------------------------------------------------ connectors/stripe.rs
+        "Stripe: Unvollständige Daten in der Antwort. Es wurden keine Daten übernommen." => {
+            "Stripe: Incomplete data in the response. No data was taken over."
+        }
+        "Auszahlung zurück" => "Payout returned",
+        "Korrektur" => "Adjustment",
+        "Stripe-Gebühr" => "Stripe fee",
+        "Aufladung" => "Top-up",
+        "Stripe: Dem Schlüssel fehlt ein Leserecht. Stripe meldet: {0}" => {
+            "Stripe: The key lacks a reading permission. Stripe says: {0}"
+        }
+        "Stripe: Der API-Schlüssel ist ungültig oder wurde widerrufen. Bitte im Stripe-Dashboard unter Entwickler → API-Schlüssel prüfen." => {
+            "Stripe: The API key is invalid or was revoked. Please check it in the Stripe dashboard under Developers → API keys."
+        }
+        "Stripe: Die API antwortet nicht (HTTP {0}). Bitte später erneut versuchen." => {
+            "Stripe: The API does not respond (HTTP {0}). Please try again later."
+        }
+        "Stripe: Unerwartete Antwort der API (HTTP {0})." => {
+            "Stripe: Unexpected API response (HTTP {0})."
+        }
+        "Stripe: Die Liste wurde nicht vollständig geliefert. Bitte den Abruf erneut starten." => {
+            "Stripe: The list was not delivered completely. Please start the sync again."
+        }
+        "Stripe: API-Schlüssel erforderlich." => "Stripe: API key required.",
+        "PayPal hat „Transaction Search“ für diese App noch nicht freigegeben. Prüfe den Haken unter {0} und speichere; sonst später noch einmal abrufen." => {
+            "PayPal has not yet granted “Transaction Search” to this app. Check the box under {0} and save; otherwise fetch again later."
+        }
+        " Das alte Zugriffsrecht konnte nicht abgemeldet werden." => {
+            " The old access token could not be revoked."
+        }
+        "Stripe: Das ist ein Schlüssel aus dem Testmodus. Bitte einen Schlüssel aus dem Live-Modus verwenden." => {
+            "Stripe: This is a test mode key. Please use a key from live mode."
+        }
+        "Stripe: Bitte einen eingeschränkten Schlüssel verwenden (beginnt mit „rk_“), nur mit Leserechten. Ein geheimer Schlüssel („sk_“) wird nicht angenommen." => {
+            "Stripe: Please use a restricted key (starts with “rk_”) with reading permissions only. A secret key (“sk_”) is not accepted."
+        }
+        "Stripe: Der Schlüssel darf Zahlungen nicht lesen. Die Umsätze kommen ohne die Namen der Zahlenden." => {
+            "Stripe: The key may not read payments. The bookings come without the payers' names."
+        }
+        "Stripe API (eigener eingeschränkter Schlüssel)" => "Stripe API (own restricted key)",
+        "Stripe: Guthaben und alle Bewegungen (Zahlungen, Gebühren, Erstattungen, Auszahlungen). Eingeschränkten Schlüssel im Stripe-Dashboard unter Entwickler → API-Schlüssel anlegen, nur mit Leserechten." => {
+            "Stripe: balance and all movements (payments, fees, refunds, payouts). Create a restricted key in the Stripe dashboard under Developers → API keys, with reading permissions only."
+        }
         "Bitpanda Public API (eigener API-Schlüssel)" => "Bitpanda Public API (own API key)",
         "Name (nur Anzeige)" => "Name (display only)",
         "Bitpanda: Depot mit allen Positionen (Krypto, Aktien, ETFs, Metalle) und das Fiat-Guthaben mit allen Umsätzen. API-Schlüssel bei Bitpanda unter Kontoeinstellungen → API-Schlüssel anlegen, nur mit den lesenden Bereichen „balance“, „transaction“ und „trading“ (keine „-write“-Bereiche). Ein Schlüssel gilt höchstens ein Jahr." => {
@@ -2193,6 +2270,9 @@ fn english(de: &str) -> Option<&'static str> {
         }
         // ------------------------------------------------------------ importers/portal_import.rs
         "Keine Umsätze erkannt." => "No transactions found.",
+        "Die Datei gehört zu einem anderen Konto (IBAN endet auf {0}). Es wurde nichts importiert." => {
+            "The file belongs to another account (IBAN ends in {0}). Nothing was imported."
+        }
         "Kartenzuordnung nicht eindeutig. Keine Daten übernommen." => {
             "The card could not be identified unambiguously. No data was imported."
         }
@@ -2305,6 +2385,8 @@ fn english(de: &str) -> Option<&'static str> {
             "A login with this name already exists for this access method."
         }
         "Keine Sitzungs-Cookies übergeben" => "No session cookies were passed",
+        "Dieser Zugang hat keine PSD2-Sitzung" => "This login has no PSD2 session",
+        "Die Sitzung ist nicht lesbar" => "The session cannot be read",
         // ------------------------------------------------------------ loans.rs (#36)
         "Bitte einen Namen für das Darlehen angeben." => "Please enter a name for the loan.",
         "Der Name ist zu lang (höchstens {0} Zeichen)." => {
@@ -2384,6 +2466,22 @@ fn english(de: &str) -> Option<&'static str> {
         }
         "Der Zinssatz eines manuellen Darlehens steht in dessen Einstellungen." => {
             "The interest rate of a manual loan is kept in its settings."
+        }
+        "Der Suchbegriff eines manuellen Darlehens steht in dessen Einstellungen." => {
+            "The search term of a manual loan is kept in its settings."
+        }
+        "Der Suchbegriff ist zu lang." => "The search term is too long.",
+        "Zu viele Sondertilgungen." => "Too many extra repayments.",
+        "Zu viele frühere Zinssätze." => "Too many earlier interest rates.",
+        "Ungültiges Datum eines früheren Zinssatzes." => {
+            "Invalid date of an earlier interest rate."
+        }
+        "Ungültiger Zinssatz." => "Invalid interest rate.",
+        "Zwei frühere Zinssätze enden am selben Tag." => {
+            "Two earlier interest rates end on the same day."
+        }
+        "Die Datei enthält keine Buchungen in {0}, der Währung dieses Kontos." => {
+            "The file holds no bookings in {0}, this account's currency."
         }
         "Der Suchausdruck eines manuellen Darlehens steht in dessen Einstellungen." => {
             "The search expression of a manual loan is kept in its settings."
@@ -2699,12 +2797,6 @@ fn english(de: &str) -> Option<&'static str> {
             "Create a REST app on developer.paypal.com with “Transaction Search” enabled."
         }
         "Secret derselben REST-App." => "Secret of the same REST app.",
-        "PayPal hat „Transaction Search“ für diese App noch nicht freigegeben. Prüfe den Haken unter {0} und speichere; sonst später noch einmal abrufen." => {
-            "PayPal has not yet granted “Transaction Search” to this app. Check the box under {0} and save; otherwise fetch again later."
-        }
-        " Das alte Zugriffsrecht konnte nicht abgemeldet werden." => {
-            " The old access token could not be revoked."
-        }
         "PayPal API-Benutzername" => "PayPal API username",
         "Nur für den Abruf per API-Signatur (klassische NVP-API): PayPal › Kontoeinstellungen › API-Zugriff." => {
             "Only for fetching via API signature (classic NVP API): PayPal › Account settings › API access."

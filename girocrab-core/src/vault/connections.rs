@@ -56,6 +56,32 @@ pub(crate) fn pin_key(connection_id: i64) -> String {
     format!("pin.conn.{connection_id}")
 }
 
+/// What makes up a PSD2 session in an Enable Banking login's state.
+const PSD2_SESSION_KEYS: [&str; 4] = ["session_id", "valid_until", "accounts", "aspsp_name"];
+
+/// The connector key of an Enable Banking login ("enablebanking" or "enablebanking:<CC>:<bank>").
+fn require_enable_banking(db: &Connection, connection_id: i64) -> CoreResult<String> {
+    let connector: Option<String> = db
+        .query_row(
+            "SELECT connector FROM bank_connections WHERE id = ?1 AND deleted_ms IS NULL",
+            [connection_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match connector.as_deref() {
+        // Stored as "enablebanking" or "enablebanking:<CC>:<bank>".
+        Some(c) if ConnectorKind::from_str(c) == Some(ConnectorKind::EnableBanking) => {
+            Ok(c.to_string())
+        }
+        Some(_) => Err(CoreError::invalid(tr(
+            "Dieser Zugang hat keine PSD2-Sitzung",
+        ))),
+        None => Err(CoreError::NotFound {
+            what: trf("Bankzugang {0}", &[&connection_id]),
+        }),
+    }
+}
+
 /// Forgets stored sessions (cookies, PSD2 session) of a login; keeps FinTS
 /// system data.
 pub(crate) fn clear_session_inner(db: &Connection, connection_id: i64) -> CoreResult<()> {
@@ -255,10 +281,10 @@ fn merge_duplicate_account(conn: &Connection, keep: i64, dup: i64) -> CoreResult
         "UPDATE OR IGNORE loan_conditions SET account_id = ?1 WHERE account_id = ?2",
         params![keep, dup],
     )?;
-    conn.execute(
-        "UPDATE OR IGNORE loan_match_rules SET account_id = ?1 WHERE account_id = ?2",
-        params![keep, dup],
-    )?;
+    // the newer expression and extra repayments win, whichever account held them (Codex 21.12.2026)
+    crate::loans::match_rule::pass_on(conn, dup, keep)?;
+    conn.execute("DELETE FROM loan_match_rules WHERE account_id = ?1", [dup])?;
+    crate::loans::rate_match::pass_on(conn, dup, keep)?;
     let keep_has_holdings: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM holdings WHERE account_id = ?1)",
         [keep],
@@ -547,6 +573,119 @@ impl Vault {
     pub fn clear_connection_session(&self, connection_id: i64) -> Result<(), CoreError> {
         let db = self.db()?;
         clear_session_inner(&db, connection_id)
+    }
+
+    /// PSD2 session of an Enable Banking login as JSON text (session id, validity,
+    /// account list), for an app that carries it to the user's other devices itself:
+    /// the vault sync leaves sessions out. `None` without a stored session.
+    pub fn connection_psd2_session(&self, connection_id: i64) -> Result<Option<String>, CoreError> {
+        let db = self.db()?;
+        require_enable_banking(&db, connection_id)?;
+        let state = connection_state(&db, connection_id)?;
+        Ok(state.with_value(|v| {
+            if v["session_id"].as_str().is_none_or(str::is_empty) {
+                return None;
+            }
+            let mut out = serde_json::Map::new();
+            for k in PSD2_SESSION_KEYS {
+                if let Some(x) = v.get(k) {
+                    out.insert(k.to_string(), x.clone());
+                }
+            }
+            Some(serde_json::Value::Object(out).to_string())
+        }))
+    }
+
+    /// Stores a PSD2 session read with `connection_psd2_session` on another device.
+    /// Only the session keys are replaced; pending renames and the rest stay.
+    pub fn adopt_connection_psd2_session(
+        &self,
+        connection_id: i64,
+        session: String,
+    ) -> Result<(), CoreError> {
+        let db = self.db()?;
+        let key = require_enable_banking(&db, connection_id)?;
+        let incoming = SecretJson::from_text(session);
+        let mut neu: serde_json::Value = incoming
+            .decode()
+            .map_err(|_| CoreError::invalid(tr("Die Sitzung ist nicht lesbar")))?;
+        // Only a session the connector can read may replace the stored one.
+        if !neu.is_object() || !crate::connectors::enable_banking::readable_psd2_session(&neu) {
+            wipe(&mut neu);
+            return Err(CoreError::invalid(tr("Die Sitzung ist nicht lesbar")));
+        }
+        let state = connection_state(&db, connection_id)?;
+        // A session of another bank does not belong to this login: its bank must
+        // match the bank of the connector key and the one stored here. Without a
+        // bank name it is only taken where neither is known.
+        let target = ConnectorKind::enable_banking_target(&key).map(|(_, n)| n.trim().to_string());
+        let here = state.with_value(|v| {
+            v["aspsp_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let there = neu["aspsp_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // The stored name is the bank the connector resolved; the key holds what was searched
+        // for ("N26" for "N26 Bank"), so it only has to be part of the name (Codex 21.12.2026).
+        let other_bank = match (here, target) {
+            (Some(known), _) => there.is_none_or(|t| !t.eq_ignore_ascii_case(&known)),
+            (None, Some(searched)) => {
+                there.is_none_or(|t| !t.to_lowercase().contains(&searched.to_lowercase()))
+            }
+            (None, None) => false,
+        };
+        if other_bank {
+            wipe(&mut neu);
+            return Err(CoreError::invalid(tr("Die Sitzung ist nicht lesbar")));
+        }
+        let result = update_state(&db, connection_id, &state, |o| {
+            // The fetch progress (`history_done`, `listed_on`) is this vault's own: it says
+            // what this device has stored. An account the other device knows but this one
+            // has never listed starts from its whole history again (Codex 21.12.2026).
+            let local: Vec<serde_json::Value> = o
+                .get("accounts")
+                .and_then(|a| a.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if let Some(accs) = neu.get_mut("accounts").and_then(|a| a.as_array_mut()) {
+                for acc in accs.iter_mut() {
+                    let key = |a: &serde_json::Value, k: &str| {
+                        a[k].as_str().filter(|s| !s.is_empty()).map(str::to_string)
+                    };
+                    let mine = local.iter().find(|l| {
+                        let same = |k: &str| key(l, k).is_some() && key(l, k) == key(acc, k);
+                        same("ext_ref") || same("uid")
+                    });
+                    if let Some(obj) = acc.as_object_mut() {
+                        obj.insert(
+                            "history_done".into(),
+                            mine.and_then(|m| m.get("history_done").cloned())
+                                .unwrap_or(serde_json::Value::Bool(false)),
+                        );
+                        obj.insert(
+                            "listed_on".into(),
+                            mine.and_then(|m| m.get("listed_on").cloned())
+                                .unwrap_or(serde_json::Value::String(String::new())),
+                        );
+                    }
+                }
+            }
+            for k in PSD2_SESSION_KEYS {
+                if let Some(mut old) = o.remove(k) {
+                    wipe(&mut old);
+                }
+                if let Some(x) = neu.get(k) {
+                    o.insert(k.to_string(), x.clone());
+                }
+            }
+        });
+        wipe(&mut neu);
+        result
     }
 
     /// Reapplies the connection's document rules without replacing booking links.
@@ -1421,6 +1560,18 @@ mod tests {
                 )
                 .unwrap();
             }
+            db.execute_batch(crate::loans::rate_match::SCHEMA).unwrap();
+            db.execute(
+                "INSERT INTO loan_extra_repayments(account_id, entries, updated_ms) VALUES (?1, '2026-01-31=100000', 3)",
+                [ids[1]],
+            )
+            .unwrap();
+            // an older entry on the kept account: the retired one's newer edit wins
+            db.execute(
+                "INSERT INTO loan_extra_repayments(account_id, entries, updated_ms) VALUES (?1, '2026-02-28=5000', 1)",
+                [ids[0]],
+            )
+            .unwrap();
             (ids[0], ids[1])
         };
         assert_eq!(v.deduplicate_bank_connections().unwrap(), 1);
@@ -1442,6 +1593,21 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rules, vec![(keep_acc, "Bank 70000".to_string())]);
+        // the extra repayments of the retired loan go to the kept one
+        let extras: Vec<i64> = db
+            .prepare("SELECT account_id FROM loan_extra_repayments")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(extras, vec![keep_acc]);
+        let entries: String = db
+            .query_row("SELECT entries FROM loan_extra_repayments", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(entries, "2026-01-31=100000");
     }
 
     #[test]

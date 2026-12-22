@@ -252,6 +252,7 @@ fn stub(entry: &Value) -> Option<RemoteDocument> {
         subtype
     });
     Some(RemoteDocument {
+        delivered: String::new(),
         account_ref: String::new(),
         booking_external_id: None,
         title: if title.is_empty() {
@@ -967,6 +968,16 @@ impl PostboxSource for ConsorsbankArchive {
         self.listed
             .get(&doc.source_url)
             .and_then(|e| assign(e, accounts))
+    }
+
+    /// The archive names the account itself: a skipped account keeps its documents.
+    fn assign_with_skipped<'a>(
+        &self,
+        doc: &RemoteDocument,
+        all: &[&'a RemoteAccount],
+        _open: &[&'a RemoteAccount],
+    ) -> Option<&'a RemoteAccount> {
+        self.assign(doc, all)
     }
 }
 

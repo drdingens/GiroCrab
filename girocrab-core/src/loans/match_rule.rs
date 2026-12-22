@@ -42,8 +42,11 @@ fn stored(conn: &Connection, account_id: i64) -> CoreResult<Option<(String, i64)
 /// Hands the expression of a twin folded into its bank account on to the bank account by the
 /// rule of the merge; the twin keeps no row.
 pub(crate) fn pass_on(conn: &Connection, from: i64, to: i64) -> CoreResult<()> {
-    if let Some((expr, ms)) = stored(conn, from)? {
-        conn.execute(TAKE_NEWER, params![to, expr, ms])?;
+    if let Some((expr, ms)) = stored(conn, from)?
+        && conn.execute(TAKE_NEWER, params![to, expr, ms])? > 0
+    {
+        drop_rule_links(conn, to)?;
+        super::apply_loan_rules(conn)?;
     }
     conn.execute("DELETE FROM loan_match_rules WHERE account_id = ?1", [from])?;
     Ok(())
@@ -59,12 +62,30 @@ pub(crate) fn merge_attached(conn: &Connection, acc_map: &HashMap<i64, i64>) -> 
         .prepare("SELECT account_id, match_expr, updated_ms FROM other.loan_match_rules")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
+    let mut changed = false;
     for (oid, expr, ms) in rows {
         if let Some(&mapped) = acc_map.get(&oid) {
             let id = crate::sync_merge::twins::folded_into(conn, mapped)?.unwrap_or(mapped);
-            conn.execute(TAKE_NEWER, params![id, expr, ms])?;
+            // a newer expression from the other device: this one's rule links go, the new
+            // expression links again (Codex 21.12.2026)
+            if conn.execute(TAKE_NEWER, params![id, expr, ms])? > 0 {
+                drop_rule_links(conn, id)?;
+                changed = true;
+            }
         }
     }
+    if changed {
+        super::apply_loan_rules(conn)?;
+    }
+    Ok(())
+}
+
+/// The links a loan's expression made (whole bookings); hand-made links and parts stay.
+fn drop_rule_links(conn: &Connection, account_id: i64) -> CoreResult<()> {
+    conn.execute(
+        "DELETE FROM loan_links WHERE loan_account_id = ?1 AND part_uuid = '' AND source = 'rule'",
+        [account_id],
+    )?;
     Ok(())
 }
 
@@ -83,7 +104,7 @@ impl Vault {
     }
 
     /// Stores the search expression of a bank or offline loan account; "" clears it. A manual
-    /// loan's is part of its setup. Unchanged values write nothing.
+    /// loan's is part of its setup. Unchanged values write nothing; the links are derived anew either way.
     pub fn set_loan_match_expr(
         &self,
         account_id: i64,
@@ -100,15 +121,16 @@ impl Vault {
             )));
         }
         let old = stored(&tx, account_id)?;
-        if old.as_ref().map_or(expr.is_empty(), |o| o.0 == expr) {
-            return Ok(());
+        // an unchanged value writes nothing, but its links are derived anew (a link made under an
+        // earlier matching rule goes)
+        if !old.as_ref().map_or(expr.is_empty(), |o| o.0 == expr) {
+            let stamp = old.map_or(0, |o| o.1 + 1).max(crate::dates::now_ms());
+            tx.execute(
+                "INSERT INTO loan_match_rules(account_id, match_expr, updated_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(account_id) DO UPDATE SET match_expr = ?2, updated_ms = ?3",
+                params![account_id, expr, stamp],
+            )?;
         }
-        let stamp = old.map_or(0, |o| o.1 + 1).max(crate::dates::now_ms());
-        tx.execute(
-            "INSERT INTO loan_match_rules(account_id, match_expr, updated_ms) VALUES (?1, ?2, ?3)
-             ON CONFLICT(account_id) DO UPDATE SET match_expr = ?2, updated_ms = ?3",
-            params![account_id, expr, stamp],
-        )?;
         // the expression changed: re-derive this loan's rule links
         tx.execute(
             "DELETE FROM loan_links WHERE loan_account_id = ?1 AND part_uuid = '' AND source = 'rule'",

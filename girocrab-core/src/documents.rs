@@ -154,6 +154,10 @@ pub struct RemoteDocument {
     pub bytes: Vec<u8>,
     pub source_url: String,
     pub date: String,
+    /// Day the bank delivered it (`YYYY-MM-DD`), when it differs from `date` (a report dated
+    /// at its reference day, delivered later): it decides whether the document arrives unread.
+    /// Empty: `date`.
+    pub delivered: String,
 }
 
 pub fn sniff_mime(bytes: &[u8], file_name: &str) -> String {
@@ -192,6 +196,17 @@ pub(crate) const UNSEEN_DAYS: i64 = 45;
 fn seen_on_arrival(date: Option<jiff::civil::Date>) -> Option<i64> {
     let old = crate::dates::days_between(date?, crate::dates::today()) > UNSEEN_DAYS;
     old.then(|| jiff::Timestamp::now().as_second())
+}
+
+/// `seen_at` of a stored document by the day the bank delivered it ([`RemoteDocument::delivered`]).
+pub(crate) fn seen_by_delivery(conn: &Connection, id: i64, delivered: &str) -> CoreResult<()> {
+    if let Some(day) = crate::dates::parse_iso(delivered) {
+        conn.execute(
+            "UPDATE booking_documents SET seen_at = ?2 WHERE id = ?1",
+            params![id, seen_on_arrival(Some(day))],
+        )?;
+    }
+    Ok(())
 }
 
 /// Deletes stored documents and what belongs to them. Records no deletion (#2124): the
@@ -1724,6 +1739,36 @@ pub fn simple_pdf(lines: &[String]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A report dated at an old reference day but delivered today arrives unread (Codex 21.12.2026).
+    #[test]
+    fn a_document_delivered_today_is_unread_whatever_its_date() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE booking_documents(id INTEGER PRIMARY KEY, seen_at INTEGER);
+             INSERT INTO booking_documents(id, seen_at) VALUES (1, 1);",
+        )
+        .unwrap();
+        let today = crate::dates::iso(crate::dates::today());
+        seen_by_delivery(&conn, 1, &today).unwrap();
+        let seen: Option<i64> = conn
+            .query_row(
+                "SELECT seen_at FROM booking_documents WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(seen, None);
+        seen_by_delivery(&conn, 1, "2020-01-01").unwrap();
+        let seen: Option<i64> = conn
+            .query_row(
+                "SELECT seen_at FROM booking_documents WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(seen.is_some());
+    }
 
     /// Characters of a text as IBM-273 bytes, the way comdirect's mainframe prints them.
     fn ebcdic(text: &str) -> Vec<u8> {

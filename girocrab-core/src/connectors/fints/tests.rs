@@ -2464,6 +2464,14 @@ fn vop_report_is_parsed_not_searched() {
         ),
         "RVNM"
     );
+    // Two statuses in one transaction and none in the other: the count adds up,
+    // the second transaction still has no result (Codex 21.12.2026).
+    assert_eq!(
+        code_of(
+            "<OrgnlNbOfTxs>2</OrgnlNbOfTxs><TxInfAndSts><TxSts>RCVC</TxSts><TxSts>RCVC</TxSts></TxInfAndSts><TxInfAndSts></TxInfAndSts>"
+        ),
+        "RVNA"
+    );
     // Fewer statuses than announced transactions: not certain.
     assert_eq!(
         code_of("<OrgnlNbOfTxs>2</OrgnlNbOfTxs><TxSts>RCVC</TxSts>"),

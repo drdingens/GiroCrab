@@ -226,6 +226,57 @@ pub(crate) fn offered_tan_functions(state: &crate::secret::SecretJson) -> Vec<(S
 /// Structural trace of the TAN parameters (HITANS/HIPINS, TAN media classes) for the
 /// `GIROCRAB_DEPOT_DEBUG=1` log. Bank-wide parameters and method names only; the TAN media
 /// entries (card numbers, device names) are reduced to class and status.
+/// GroupBanking: names of the TAN media in a HITAB answer, in the bank's order, without
+/// duplicates. `active_only`: only media with status 1 (active).
+pub(super) fn tan_media_names(reply: &BankReply, active_only: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(hitab) = reply.first("HITAB") else {
+        return out;
+    };
+    for el in hitab.elements.iter().skip(2) {
+        let texts: Vec<&str> = el.iter().map(|v| v.text()).collect();
+        if active_only && texts.get(1) != Some(&"1") {
+            continue;
+        }
+        // The name has a fixed place (v4: 12, v5: 13, after card data, account and validity).
+        // Elsewhere stand IDs such as the card number ("ABC1234567-10" at apoBank), which the
+        // bank does not take as the medium name.
+        let at = if hitab.version() >= 5 { 13 } else { 12 };
+        let name: Option<&str> = texts
+            .get(at)
+            .copied()
+            .filter(|t| t.chars().any(|c| c.is_alphabetic()) && t.len() > 2)
+            .or_else(|| {
+                let found: Vec<&str> = texts
+                    .iter()
+                    .skip(2)
+                    .copied()
+                    .filter(|t| t.chars().any(|c| c.is_alphabetic()) && t.len() > 2)
+                    .collect();
+                // only what reads like a name (lower-case letters or a space): an ID such as a
+                // card number or an IBAN is never offered as a medium name
+                found
+                    .iter()
+                    .copied()
+                    .find(|t| t.chars().any(|c| c.is_lowercase() || c == ' '))
+            });
+        if let Some(name) = name
+            && !out.iter().any(|n| n == name)
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// GroupBanking: the login ends here so that the app can ask which TAN medium to use.
+pub(super) fn tan_medium_choice(names: &[String]) -> crate::CoreError {
+    crate::CoreError::Bank {
+        code: "TANMEDIUM".into(),
+        message: names.join("\n"),
+    }
+}
+
 fn trace_tan_parameters(reply: &BankReply) {
     for id in ["HITANS", "HIPINS"] {
         for s in reply.all(id) {
@@ -753,18 +804,14 @@ impl FinTsConnector {
                 self.st.init_without_hktan = false;
             }
         }
-        if let (Some(hitab), true) = (reply.first("HITAB"), self.tan_medium_override.is_empty()) {
-            for el in hitab.elements.iter().skip(2) {
-                let texts: Vec<&str> = el.iter().map(|v| v.text()).collect();
-                if texts.get(1) == Some(&"1")
-                    && let Some(name) = texts
-                        .iter()
-                        .skip(2)
-                        .find(|t| t.chars().any(|c| c.is_alphabetic()) && t.len() > 2)
-                {
-                    self.st.tan_medium = name.to_string();
-                    break;
-                }
+        if reply.first("HITAB").is_some() && self.tan_medium_override.is_empty() {
+            // GroupBanking: one active medium is taken as before; with several the user chooses
+            // (the first one may be a device no longer in use).
+            let mut names = tan_media_names(reply, true);
+            if names.len() == 1 {
+                self.st.tan_medium = names.remove(0);
+            } else if names.len() > 1 {
+                self.tan_media_seen = names;
             }
         }
     }

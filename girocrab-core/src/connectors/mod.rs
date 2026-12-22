@@ -64,6 +64,8 @@ pub mod scalable;
 pub mod schwaebisch_hall;
 pub mod sharinbox;
 pub(crate) mod sparkasse_postfach;
+pub mod stripe;
+pub mod sumup;
 pub mod template;
 pub mod trade_republic;
 pub mod trading212;

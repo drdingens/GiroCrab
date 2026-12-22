@@ -208,6 +208,7 @@ fn document(e: &Entry, bytes: Vec<u8>) -> RemoteDocument {
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
     RemoteDocument {
+        delivered: String::new(),
         account_ref: e.account_ref.clone(),
         booking_external_id: None,
         title: title(e),

@@ -562,7 +562,9 @@ impl Vault {
         let _ = backup::drop_triggers_and_views(conn, "main");
         // All pending steps in one transaction (SQLite DDL is transactional): an
         // aborted run leaves the old schema and `user_version`, never half of it.
-        crate::schema::migrate(conn)
+        crate::schema::migrate(conn)?;
+        // GroupBanking: loan expressions of an earlier build move to `loan_match_rules`.
+        crate::loans::rate_match::fold_legacy(conn)
     }
 
     /// Writes a consistent copy of this vault to `dest_path` (replacing it),

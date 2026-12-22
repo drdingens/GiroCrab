@@ -62,6 +62,18 @@ pub(crate) trait PostboxSource: Send {
     ) -> Option<&'a RemoteAccount> {
         document_account(doc, accounts)
     }
+    /// [`assign`](Self::assign) when some accounts are skipped in this fetch: a
+    /// document naming one of `all` goes there, a skipped account included (it is
+    /// still that account's document); only the fallback picks among `open`.
+    fn assign_with_skipped<'a>(
+        &self,
+        doc: &RemoteDocument,
+        all: &[&'a RemoteAccount],
+        open: &[&'a RemoteAccount],
+    ) -> Option<&'a RemoteAccount> {
+        let text = crate::documents::extract_pdf_text(&doc.bytes);
+        assign_account(&doc.title, &text, all).or_else(|| default_account(open))
+    }
 }
 
 #[async_trait]
@@ -258,15 +270,21 @@ impl BankConnector for FintsWithPostbox {
 
     async fn fetch(&mut self, ctx: &ConnectContext) -> CoreResult<FetchResult> {
         let mut out = self.fints.fetch(ctx).await?;
-        let accounts: Vec<&RemoteAccount> = out
-            .accounts
+        let all: Vec<&RemoteAccount> = out.accounts.iter().collect();
+        let accounts: Vec<&RemoteAccount> = all
             .iter()
+            .copied()
             .filter(|a| !ctx.skipped_accounts.contains(&a.external_ref))
             .collect();
         let mut matched = 0usize;
         let mut docs = std::mem::take(&mut self.docs);
         for d in &mut docs {
-            if let Some(a) = self.rest.assign(d, &accounts) {
+            let found = if accounts.len() == all.len() {
+                self.rest.assign(d, &accounts)
+            } else {
+                self.rest.assign_with_skipped(d, &all, &accounts)
+            };
+            if let Some(a) = found {
                 d.account_ref = a.external_ref.clone();
                 matched += 1;
             }
@@ -682,6 +700,7 @@ mod tests {
 
     fn doc(title: &str, text: &str) -> RemoteDocument {
         RemoteDocument {
+            delivered: String::new(),
             account_ref: String::new(),
             booking_external_id: None,
             title: title.into(),
@@ -899,19 +918,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_document_of_a_skipped_account_goes_to_the_only_remaining_girokonto() {
-        // the joint account is skipped, the Girokonto and the depot remain: one Girokonto is evidence enough
-        let docs = vec![doc("Kontoauszug", "IBAN DE75 2004 1155 0765 4321 00")];
+    async fn a_document_of_a_skipped_account_stays_with_that_account() {
+        // the joint account is skipped in this fetch: its statement is still its own (Codex 21.12.2026);
+        // a document naming no account goes to the only remaining Girokonto
+        let docs = vec![
+            doc("Kontoauszug", "IBAN DE75 2004 1155 0765 4321 00"),
+            doc("Information", "Neue Bedingungen"),
+        ];
         let (mut w, _) = wrapped(false, Some(docs));
         let c = ctx(&[JOINT_IBAN]);
         w.begin(&c).await.unwrap();
         w.respond(&c, ChallengeResponse::Poll).await.unwrap();
         w.respond(&c, ChallengeResponse::Poll).await.unwrap();
         w.respond(&c, ChallengeResponse::Poll).await.unwrap();
-        assert_eq!(
-            w.fetch(&c).await.unwrap().documents[0].account_ref,
-            GIRO_IBAN
-        );
+        let got = w.fetch(&c).await.unwrap().documents;
+        assert_eq!(got[0].account_ref, JOINT_IBAN);
+        assert_eq!(got[1].account_ref, GIRO_IBAN);
     }
 
     #[test]

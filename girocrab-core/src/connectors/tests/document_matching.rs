@@ -74,6 +74,7 @@ fn tr_document(
     date: &str,
 ) -> crate::documents::RemoteDocument {
     crate::documents::RemoteDocument {
+        delivered: String::new(),
         account_ref: "tr:cash".into(),
         booking_external_id: None,
         title: format!("Abrechnung \u{2013} {subject}"),
@@ -493,6 +494,7 @@ fn cd_document(
     date: &str,
 ) -> crate::documents::RemoteDocument {
     crate::documents::RemoteDocument {
+        delivered: String::new(),
         account_ref: account_ref.into(),
         booking_external_id: None,
         title: title.into(),

@@ -142,6 +142,29 @@ fn de_accounts<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<EbAccount>, D::Err
         .collect())
 }
 
+/// A PSD2 session taken over from another device must be one this connector
+/// can read: the same types as the stored state, a session id, a date as
+/// validity and an id for every account.
+pub(crate) fn readable_psd2_session(v: &serde_json::Value) -> bool {
+    let Ok(st) = serde_json::from_value::<PsdState>(v.clone()) else {
+        return false;
+    };
+    let dated = st.valid_until.len() >= 10
+        && st.valid_until.as_bytes()[..10]
+            .iter()
+            .enumerate()
+            .all(|(i, b)| {
+                if i == 4 || i == 7 {
+                    *b == b'-'
+                } else {
+                    b.is_ascii_digit()
+                }
+            });
+    !st.session_id.expose().trim().is_empty()
+        && dated
+        && st.accounts.iter().all(|a| !a.uid.trim().is_empty())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PsdState {
     // Optional: "Neu verbinden" / "Sitzung löschen" remove both from the

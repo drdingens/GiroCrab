@@ -71,6 +71,7 @@ fn status_without_interest_counts_payments_after_the_anchor() {
     let s = setup("2026-08-01", 8_400_00, None, "");
     let st = compute_status(
         &s,
+        &[],
         &[
             ("2026-08-01".into(), -300_00),
             ("2026-09-01".into(), -300_00),
@@ -90,17 +91,17 @@ fn status_without_interest_counts_payments_after_the_anchor() {
 
 #[test]
 fn status_with_interest_only_counts_principal() {
-    // 6 % p.a. on 10,000.00 for 30 days = 49.32 interest
+    // 6 % p.a. on 10,000.00 for the month of January = 50.00 interest, like the bank's statement
     let s = setup("2026-01-01", 10_000_00, Some(60_000), "");
-    let st = compute_status(&s, &[("2026-01-31".into(), -500_00)]);
-    assert_eq!(st.interest_cents, 4_932);
-    assert_eq!(st.principal_cents, 500_00 - 4_932);
-    assert_eq!(st.remaining_cents, 10_000_00 + 4_932 - 500_00);
+    let st = compute_status(&s, &[], &[("2026-01-31".into(), -500_00)]);
+    assert_eq!(st.interest_cents, 50_00);
+    assert_eq!(st.principal_cents, 500_00 - 50_00);
+    assert_eq!(st.remaining_cents, 10_000_00 + 50_00 - 500_00);
     // a payment below the monthly interest never pays the loan off
-    let st = compute_status(&s, &[("2026-01-31".into(), -40_00)]);
+    let st = compute_status(&s, &[], &[("2026-01-31".into(), -40_00)]);
     assert_eq!(st.months_left, None);
     // no payment yet: balance is the Stand
-    let st = compute_status(&s, &[]);
+    let st = compute_status(&s, &[], &[]);
     assert_eq!(st.remaining_cents, 10_000_00);
     assert_eq!(st.as_of_date, "2026-01-01");
     assert_eq!(st.months_left, None);
@@ -109,7 +110,7 @@ fn status_with_interest_only_counts_principal() {
 #[test]
 fn overpaid_loan_stops_at_zero() {
     let s = setup("2026-01-01", 100_00, None, "");
-    let st = compute_status(&s, &[("2026-02-01".into(), -300_00)]);
+    let st = compute_status(&s, &[], &[("2026-02-01".into(), -300_00)]);
     assert_eq!(st.remaining_cents, 0);
     assert_eq!(st.months_left, Some(0));
 }
@@ -117,7 +118,7 @@ fn overpaid_loan_stops_at_zero() {
 #[test]
 fn incoming_payout_increases_the_debt() {
     let s = setup("2026-01-01", 1_000_00, None, "");
-    let st = compute_status(&s, &[("2026-02-01".into(), 500_00)]);
+    let st = compute_status(&s, &[], &[("2026-02-01".into(), 500_00)]);
     assert_eq!(st.remaining_cents, 1_500_00);
 }
 
@@ -988,4 +989,43 @@ fn one_link_map_keeps_whole_and_part_entries_apart() {
     assert!(linked(rates[0], ""));
     assert!(!linked(rewe, ""));
     assert!(linked(rewe, &p1));
+}
+
+/// A manual loan has no IBAN; the front end shares its logo and settings under
+/// this key, which stays the same across calls and differs between accounts.
+#[test]
+fn a_manual_loan_has_its_own_sync_key() {
+    let (v, _dir) = temp_vault();
+    let a = v
+        .create_manual_loan(setup("2026-08-01", 1_000_00, None, ""))
+        .unwrap();
+    let b = v
+        .create_manual_loan(setup("2026-08-01", 1_000_00, None, ""))
+        .unwrap();
+    let ka = v.account_sync_key(a).unwrap();
+    assert_eq!(ka.len(), 64);
+    assert_eq!(ka, v.account_sync_key(a).unwrap());
+    assert_ne!(ka, v.account_sync_key(b).unwrap());
+    assert!(v.account_sync_key(999_999).is_err());
+}
+
+#[test]
+fn status_takes_each_month_at_the_rate_valid_in_it() {
+    let s = setup("2026-01-31", 10_000_00, Some(36_500), "");
+    let periods = [LoanRatePeriod {
+        until: "2026-02-28".into(),
+        rate_ppm: 0,
+    }];
+    // February free; March at 3,65 % on 9,900.00 = 30.11; the rate of 2 April counts for March,
+    // so the third rate adds no month
+    let st = compute_status(
+        &s,
+        &periods,
+        &[
+            ("2026-02-28".into(), -100_00),
+            ("2026-03-31".into(), -100_00),
+            ("2026-04-02".into(), -100_00),
+        ],
+    );
+    assert_eq!(st.interest_cents, 30_11);
 }

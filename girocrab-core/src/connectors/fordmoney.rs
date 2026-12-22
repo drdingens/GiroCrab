@@ -917,6 +917,7 @@ impl FordMoneyConnector {
                 .unwrap_or_default();
             known.insert(row.key());
             out.push(RemoteDocument {
+                delivered: String::new(),
                 account_ref,
                 booking_external_id: None,
                 title: row.subject.clone(),

@@ -320,3 +320,139 @@ fn synced_marker_round_trips_default_and_is_forgotten() {
     forget(&v.db().unwrap(), id).unwrap();
     assert_eq!(synced(&v), None);
 }
+
+/// A second device takes over the PSD2 session and keeps what else is in its state.
+#[test]
+fn psd2_session_moves_between_vaults() {
+    let (_d1, a) = vault("psd2-session-a");
+    let (_d2, b) = vault("psd2-session-b");
+    let from = login(&a, "enablebanking:DE:PayPal", "paypal");
+    let to = login(&b, "enablebanking", "paypal");
+    assert_eq!(a.connection_psd2_session(from).unwrap(), None);
+    a.db()
+        .unwrap()
+        .execute(
+            "UPDATE bank_connections SET state_json = '{\"session_id\":\"s-1\",\"valid_until\":\"2027-01-01\",\"accounts\":[{\"uid\":\"u1\",\"history_done\":true,\"listed_on\":\"2026-12-20\"}],\"renames\":[[\"x\",\"y\"]]}' WHERE id = ?1",
+            [from],
+        )
+        .unwrap();
+    b.db()
+        .unwrap()
+        .execute(
+            "UPDATE bank_connections SET state_json = '{\"revoked\":[\"r\"]}' WHERE id = ?1",
+            [to],
+        )
+        .unwrap();
+    let session = a.connection_psd2_session(from).unwrap().unwrap();
+    assert!(session.contains("s-1") && session.contains("u1") && !session.contains("renames"));
+    b.adopt_connection_psd2_session(to, session).unwrap();
+    let state: String = b
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT state_json FROM bank_connections WHERE id = ?1",
+            [to],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(state.contains("s-1") && state.contains("u1") && state.contains("revoked"));
+    // the other device's fetch progress does not come along (Codex 21.12.2026)
+    let v: serde_json::Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(v["accounts"][0]["history_done"], serde_json::json!(false));
+    assert_eq!(v["accounts"][0]["listed_on"], serde_json::json!(""));
+    // what this device listed itself stays
+    b.db()
+        .unwrap()
+        .execute(
+            "UPDATE bank_connections SET state_json = '{\"accounts\":[{\"uid\":\"u1\",\"history_done\":true,\"listed_on\":\"2026-06-01\"}]}' WHERE id = ?1",
+            [to],
+        )
+        .unwrap();
+    b.adopt_connection_psd2_session(to, a.connection_psd2_session(from).unwrap().unwrap())
+        .unwrap();
+    let state: String = b
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT state_json FROM bank_connections WHERE id = ?1",
+            [to],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(v["accounts"][0]["history_done"], serde_json::json!(true));
+    assert_eq!(
+        v["accounts"][0]["listed_on"],
+        serde_json::json!("2026-06-01")
+    );
+    assert!(b.connection_status(to).unwrap().has_session);
+    assert!(b.adopt_connection_psd2_session(to, "{}".into()).is_err());
+    // Malformed sessions and a session of another bank leave the stored one alone.
+    for bad in [
+        r#"{"session_id":" "}"#,
+        r#"{"session_id":"s-2","accounts":false}"#,
+        r#"{"session_id":"s-2","valid_until":123}"#,
+        r#"{"session_id":"s-2","valid_until":"2027-01-01","accounts":{}}"#,
+        r#"{"session_id":"s-2","valid_until":"2027-01-01","accounts":[{}]}"#,
+        r#"{"session_id":"s-2","valid_until":null}"#,
+        r#"{"session_id":"s-2","valid_until":"morgen"}"#,
+    ] {
+        assert!(
+            b.adopt_connection_psd2_session(to, bad.into()).is_err(),
+            "{bad}"
+        );
+    }
+    b.adopt_connection_psd2_session(
+        to,
+        r#"{"session_id":"s-3","valid_until":"2027-01-01","aspsp_name":"PayPal"}"#.into(),
+    )
+    .unwrap();
+    assert!(
+        b.adopt_connection_psd2_session(
+            to,
+            r#"{"session_id":"s-4","valid_until":"2027-01-01","aspsp_name":"N26"}"#.into()
+        )
+        .is_err()
+    );
+    // Without a bank name it is not taken once the bank is known.
+    assert!(
+        b.adopt_connection_psd2_session(
+            to,
+            r#"{"session_id":"s-5","valid_until":"2027-01-01"}"#.into()
+        )
+        .is_err()
+    );
+    // The bank of the connector key counts even before any session was stored.
+    let fresh = login(&b, "enablebanking:DE:N26", "n26");
+    assert!(
+        b.adopt_connection_psd2_session(
+            fresh,
+            r#"{"session_id":"s-6","valid_until":"2027-01-01","aspsp_name":"PayPal"}"#.into()
+        )
+        .is_err()
+    );
+    // the resolved name of the searched bank is that bank (Codex 21.12.2026)
+    let resolved = login(&b, "enablebanking:DE:N26", "n26 resolved");
+    b.adopt_connection_psd2_session(
+        resolved,
+        r#"{"session_id":"s-7","valid_until":"2027-01-01","aspsp_name":"N26 Bank"}"#.into(),
+    )
+    .unwrap();
+    let state: String = b
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT state_json FROM bank_connections WHERE id = ?1",
+            [to],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        state.contains("s-3")
+            && !state.contains("s-4")
+            && !state.contains("s-2")
+            && !state.contains("s-5")
+    );
+    let other = login(&b, "fints_generic", "bank");
+    assert!(b.connection_psd2_session(other).is_err());
+}

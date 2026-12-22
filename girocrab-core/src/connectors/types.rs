@@ -647,7 +647,8 @@ pub struct FetchResult {
     /// including the ones that have none.
     pub standing_orders_fetched: Vec<String>,
     /// Scheduled transfers (Terminüberweisungen, HKCSB) the bank reported; they are matched with
-    /// the stored ones of each account in `scheduled_transfers_fetched`.
+    /// the stored ones of each account in `scheduled_transfers_fetched`. Those of an account not
+    /// in it (list incomplete) only add or update stored orders (#3660).
     pub scheduled_transfers: Vec<RemoteScheduledTransfer>,
     /// Accounts (external refs) whose scheduled transfers were fetched completely.
     pub scheduled_transfers_fetched: Vec<String>,

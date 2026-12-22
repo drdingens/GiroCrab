@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::bpd::is_segment_code;
-use super::syntax::{Segment, SegmentBuilder};
+use super::syntax::{Segment, SegmentBuilder, Value};
 use super::{BankReply, FinTsConnector, PreparedOrder, SepaAccount, Vop, sepa};
 use crate::connectors::{
     BatchTransferJob, ConnectContext, PayeeCheck, PayeeMatch, Phase, TransferJob, TransferResult,
@@ -241,6 +241,105 @@ pub(super) fn worst_vop_code(candidates: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+/// Structural trace of a name check reply (only with `GIROCRAB_DEPOT_DEBUG=1`):
+/// which result codes stand where, the shape of HIVPP and the return codes.
+/// Never names, IBANs or amounts: of every component only its length, of the
+/// report only the XML tag in front of each result code.
+pub(super) fn trace_vop(reply: &BankReply, h: &Segment, step: &str) {
+    if !crate::depot_debug::enabled() {
+        return;
+    }
+    const CODES: [&str; 5] = VOP_CODES;
+    let shape = h
+        .elements
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, el)| {
+            let parts = el
+                .iter()
+                .map(|v| match v {
+                    Value::Binary(b) => format!("bin{}", b.len()),
+                    Value::Text(t) if CODES.contains(&t.trim()) => t.trim().to_string(),
+                    Value::Text(t) => t.chars().count().to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(":");
+            format!("{i}=[{parts}]")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut found = Vec::new();
+    for (i, el) in h.elements.iter().enumerate() {
+        let Some(Value::Binary(b)) = el.first() else {
+            continue;
+        };
+        let text = crate::text::decode_bank_bytes(b);
+        // Only the exact form pain.002.001.NN, nothing that follows it.
+        let version = text
+            .find("pain.002.001.")
+            .and_then(|p| text.get(p..p + 15))
+            .filter(|v| v[13..].chars().all(|c| c.is_ascii_digit()))
+            .map(str::to_string)
+            .or_else(|| text.contains("pain.002").then(|| "pain.002".to_string()))
+            .unwrap_or_default();
+        if !version.is_empty() {
+            found.push(format!("{i}:format={version}"));
+        }
+        for code in CODES {
+            for (pos, _) in text.match_indices(code) {
+                let before = &text[..pos];
+                let tag = before
+                    .rfind('<')
+                    .map(|s| {
+                        before[s + 1..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default();
+                // Only element names of the report, never free text.
+                const TAGS: [&str; 10] = [
+                    "TxSts",
+                    "GrpSts",
+                    "DtldSts",
+                    "AddtlInf",
+                    "Cd",
+                    "Prtry",
+                    "Rsn",
+                    "StsRsnInf",
+                    "/DtldNbOfTxs",
+                    "/TxSts",
+                ];
+                let tag = if TAGS.contains(&tag.as_str()) {
+                    tag.as_str()
+                } else {
+                    "other"
+                };
+                let direct = before.ends_with('>');
+                found.push(format!(
+                    "{i}:{code}@{tag}{}",
+                    if direct { "" } else { "(text)" }
+                ));
+            }
+        }
+    }
+    let codes = [
+        "0010", "0020", "3040", "3060", "3076", "3090", "3091", "3945", "3955", "3956",
+    ]
+    .iter()
+    .filter(|c| reply.has(c))
+    .copied()
+    .collect::<Vec<_>>()
+    .join(",");
+    crate::depot_debug::log(&format!(
+        "fints vop {step}: version={} result={:?} shape={shape} report={found:?} codes=[{codes}] errors={}",
+        h.version(),
+        vop_result_code(h),
+        reply.errors().len()
+    ));
+}
+
 /// FinTS VOP 1.02, E.8.1: the flow is steered by return codes, not by the
 /// result in HIVPP. A name deviation (also "not applicable") always comes with
 /// 3945 and 3090; 3091 tells the client that no HKVPA is needed. 3091 without
@@ -471,6 +570,20 @@ pub(super) fn report_statuses(report: &str) -> Option<ReportStatuses> {
                 certain = false;
             }
         }
+    }
+    // Each transaction states its own result once: two statuses in one and none
+    // in another would still add up to the announced count.
+    if doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "TxInfAndSts")
+        .any(|t| {
+            t.descendants()
+                .filter(|d| d.is_element() && d.tag_name().name() == "TxSts")
+                .count()
+                != 1
+        })
+    {
+        certain = false;
     }
     // Statistics alone, a neutral group status or no result code at all: not certain.
     if !definite {
@@ -887,6 +1000,7 @@ impl FinTsConnector {
         let mut waited = std::time::Duration::ZERO;
         for _ in 0..10 {
             let Some(h) = reply.first("HIVPP") else { break };
+            trace_vop(&reply, h, "check");
             let code = vop_result_code(h);
             let polling = h.binary(3).map(|b| b.to_vec());
             if !reply.errors().is_empty()
@@ -926,6 +1040,7 @@ impl FinTsConnector {
     /// `Some` = the user has to confirm.
     pub(super) fn evaluate_payee(&mut self, reply: &BankReply) -> Option<PayeeCheck> {
         let h = reply.first("HIVPP")?;
+        trace_vop(reply, h, "evaluate");
         self.vop_id = h.binary(1).map(|b| b.to_vec()).filter(|b| !b.is_empty());
         let code = vop_result_code(h);
         let order = self.order.as_ref()?;
@@ -1058,7 +1173,7 @@ impl FinTsConnector {
     /// the reply; for a transfer it decides executed / rejected / unknown.
     pub(super) async fn after_approval(
         &mut self,
-        _ctx: &ConnectContext,
+        ctx: &ConnectContext,
         reply: BankReply,
     ) -> CoreResult<Phase> {
         if !self.order_submitted {
@@ -1066,7 +1181,7 @@ impl FinTsConnector {
             // updated (3050) with this answer, not with the init (#3131)
             self.learn_bpd(&reply);
             self.check_reply(&reply)?;
-            return Ok(Phase::Ready);
+            return self.tan_media_after_login(ctx).await;
         }
         let instant = self.order.as_ref().is_some_and(|o| o.instant);
         match classify_approval_reply(&reply, instant) {

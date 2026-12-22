@@ -817,6 +817,7 @@ impl FfbConnector {
             };
             p.known.insert(row.id.clone());
             p.downloaded.push(RemoteDocument {
+                delivered: String::new(),
                 account_ref: p.depot_ref.clone(),
                 booking_external_id: None,
                 title: row.kind.clone(),

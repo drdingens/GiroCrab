@@ -1029,6 +1029,7 @@ impl OpelDirektbankConnector {
                 .cloned()
                 .unwrap_or_default();
             p.downloaded.push(RemoteDocument {
+                delivered: String::new(),
                 account_ref,
                 booking_external_id: None,
                 title: row.subject.clone(),

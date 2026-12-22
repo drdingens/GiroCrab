@@ -1051,6 +1051,7 @@ impl BhwConnector {
                 // gives it the account found now (`store_fetch`).
                 if let Some(account_ref) = account {
                     out.push(RemoteDocument {
+                        delivered: String::new(),
                         account_ref,
                         booking_external_id: None,
                         title: message_title(&m),
@@ -1138,6 +1139,7 @@ impl BhwConnector {
             }
             known.insert(source.clone());
             out.push(RemoteDocument {
+                delivered: String::new(),
                 account_ref,
                 booking_external_id: None,
                 title: message_title(&m),

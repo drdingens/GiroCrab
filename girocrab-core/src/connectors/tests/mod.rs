@@ -455,6 +455,7 @@ fn history_bookings_arrive_checked_and_stored_documents_get_linked() {
         balance_date: "2026-11-10".into(),
     };
     let doc = |bytes: &[u8], booking: Option<&str>| crate::documents::RemoteDocument {
+        delivered: String::new(),
         account_ref: "tr:cash".into(),
         booking_external_id: booking.map(str::to_string),
         title: "Abrechnung – Beispiel".into(),
@@ -4223,6 +4224,7 @@ mod postbox;
 pub(crate) mod redirects;
 mod scalable_activities;
 mod scalable_day_change;
+mod scheduled_confirmed;
 mod standing_order;
 mod statements_auto;
 mod sync_session_retry;
@@ -4301,6 +4303,7 @@ fn fetch_with_document() -> FetchResult {
             balance_date: "2026-11-10".into(),
         }],
         documents: vec![crate::documents::RemoteDocument {
+            delivered: String::new(),
             account_ref: "tr:cash".into(),
             booking_external_id: None,
             title: "Kosteninformation".into(),

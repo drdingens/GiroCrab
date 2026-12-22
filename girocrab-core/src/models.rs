@@ -109,6 +109,12 @@ pub enum ConnectorKind {
     BwBankCard,
     /// Bitpanda depot and fiat wallets via the official Bitpanda Public API (read-only API key).
     Bitpanda,
+    /// Stripe balance and balance transactions via the official Stripe API
+    /// (restricted read-only key). GroupBanking.
+    Stripe,
+    /// SumUp card payments, fees and payouts via the official SumUp API
+    /// (API key; only reading requests are sent). GroupBanking.
+    SumUp,
     /// Ethereum addresses, watch-only: ETH balance via a node's JSON-RPC
     /// interface (PublicNode or the user's own node).
     Ethereum,
@@ -161,6 +167,8 @@ impl ConnectorKind {
             ConnectorKind::AyvensBank => "ayvens",
             ConnectorKind::BwBankCard => "bwbank",
             ConnectorKind::Bitpanda => "bitpanda",
+            ConnectorKind::Stripe => "stripe",
+            ConnectorKind::SumUp => "sumup",
             ConnectorKind::Ethereum => "ethereum",
         }
     }
@@ -240,6 +248,8 @@ impl ConnectorKind {
             ConnectorKind::AyvensBank,
             ConnectorKind::BwBankCard,
             ConnectorKind::Bitpanda,
+            ConnectorKind::Stripe,
+            ConnectorKind::SumUp,
             ConnectorKind::Ethereum,
         ]
     }

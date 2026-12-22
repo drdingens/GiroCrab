@@ -959,6 +959,7 @@ impl HanseaticConnector {
             };
             known.insert(m.id.clone());
             out.push(RemoteDocument {
+                delivered: String::new(),
                 account_ref: account_ref.clone(),
                 booking_external_id: None,
                 title: message_title(&m.kind),

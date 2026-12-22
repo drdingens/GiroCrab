@@ -104,6 +104,25 @@ pub struct LoanExtraPayment {
     pub amount_cents: i64,
 }
 
+/// An earlier interest rate of a loan, valid up to and including `until` (`YYYY-MM-DD`); the
+/// loan's own rate applies after the last one (GroupBanking).
+#[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LoanRatePeriod {
+    pub until: String,
+    pub rate_ppm: i64,
+}
+
+/// The rate on `day` (`YYYY-MM-DD`): the first period that has not ended, else `current`.
+/// `periods` sorted by `until`.
+pub(crate) fn rate_on(periods: &[LoanRatePeriod], current: Option<i64>, day: &str) -> Option<i64> {
+    periods
+        .iter()
+        .find(|p| day <= p.until.as_str())
+        .map(|p| Some(p.rate_ppm))
+        .unwrap_or(current)
+}
+
 /// One month (`2027-03`) or one year (`2027`) of the plan.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

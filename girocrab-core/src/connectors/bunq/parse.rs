@@ -327,6 +327,7 @@ pub(super) fn receipt_document(
         description.trim().to_string()
     };
     crate::documents::RemoteDocument {
+        delivered: String::new(),
         account_ref: account_ref.to_string(),
         booking_external_id: Some(booking_ext.to_string()),
         title,
@@ -352,6 +353,7 @@ pub(super) fn statement_document(
 ) -> crate::documents::RemoteDocument {
     let month = first.strftime("%Y-%m").to_string();
     crate::documents::RemoteDocument {
+        delivered: String::new(),
         account_ref: account.external_ref.clone(),
         booking_external_id: None,
         title: trf("Kontoauszug {0} – {1}", &[&month, &account.name]),

@@ -621,6 +621,10 @@ impl FinTsConnector {
         if self.st.system_id.is_empty() || self.st.sec_func.is_empty() {
             self.sync_dialog(ctx).await?;
         }
+        // GroupBanking: several active TAN media and none chosen
+        if self.tan_medium_override.is_empty() && self.tan_media_seen.len() > 1 {
+            return Err(super::bpd::tan_medium_choice(&self.tan_media_seen));
+        }
         self.open_dialog(ctx).await
     }
 
@@ -984,6 +988,50 @@ impl FinTsConnector {
         }
         if let Some(p) = self.challenge_from(&reply)? {
             return Ok(p);
+        }
+        self.tan_media_after_login(ctx).await
+    }
+
+    /// GroupBanking: the app asked for the TAN media (a job was refused with 9370 and no
+    /// medium is set). The sync dialog gave no list at this bank; the authenticated one does.
+    /// Runs on both ways a login ends: at once, or after the approval the dialog init asked for.
+    pub(super) async fn tan_media_after_login(
+        &mut self,
+        ctx: &ConnectContext,
+    ) -> CoreResult<Phase> {
+        if self.ask_tan_media && self.tan_medium_override.is_empty() && self.bank_supports("HKTAB")
+        {
+            let tab_v = self.version("HKTAB");
+            // the profile the dialog was opened with in the end (a one-step retry may have won)
+            let sec = self.sec();
+            if let Ok(r) = self
+                .send(
+                    ctx,
+                    vec![
+                        SegmentBuilder::new("HKTAB", 3, tab_v)
+                            .raw("0")
+                            .raw("A")
+                            .build(),
+                    ],
+                    &sec,
+                    None,
+                )
+                .await
+            {
+                // a lock or a refused PIN reported only here: nothing that carries the PIN
+                // may follow (neither HKEND nor a job), as in the sync dialog
+                if let Some(e) = self.refused_login(&r) {
+                    return Err(e);
+                }
+                let mut names = super::bpd::tan_media_names(&r, true);
+                if names.is_empty() {
+                    names = super::bpd::tan_media_names(&r, false);
+                }
+                if !names.is_empty() {
+                    self.end_dialog(ctx, &sec).await;
+                    return Err(super::bpd::tan_medium_choice(&names));
+                }
+            }
         }
         Ok(Phase::Ready)
     }

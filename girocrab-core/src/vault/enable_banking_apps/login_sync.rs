@@ -60,6 +60,20 @@ pub struct EnableBankingLoginApp {
 impl Vault {
     /// Every login that signs with Enable Banking, with its cross-device key
     /// and the application it uses.
+    /// A login's key across devices (hex SHA-256 of its merge key, without the
+    /// login name), for front ends that share per-login data themselves.
+    pub fn connection_sync_key(&self, connection_id: i64) -> Result<String, CoreError> {
+        sync_key(&*self.db()?, connection_id)
+    }
+
+    /// An account's key across devices (hex SHA-256 of its merge key), for front
+    /// ends that share per-account data themselves and have no IBAN to go by
+    /// (accounts without online access, cash).
+    pub fn account_sync_key(&self, account_id: i64) -> Result<String, CoreError> {
+        let key = crate::sync_merge::account_key(&*self.db()?, account_id)?;
+        Ok(hex::encode(Sha256::digest(key.as_bytes())))
+    }
+
     pub fn list_enable_banking_logins(&self) -> Result<Vec<EnableBankingLoginApp>, CoreError> {
         let db = self.db()?;
         let logins: Vec<(i64, String)> = {
