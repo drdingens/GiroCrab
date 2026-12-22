@@ -576,26 +576,26 @@ pub(crate) fn apply_loan_rules_for(conn: &Connection, transaction_id: i64) -> Co
     Ok(())
 }
 
-/// The compiled expressions of the active bank and offline loans, with their currency.
-fn other_loan_exprs(conn: &Connection) -> CoreResult<Vec<(SearchExpr, String)>> {
+/// The compiled expressions of the active bank and offline loans, with their account and currency.
+fn other_loan_exprs(conn: &Connection) -> CoreResult<Vec<(i64, SearchExpr, String)>> {
     if !has_table(conn, "main", "loan_match_rules")? {
         return Ok(Vec::new());
     }
     let mut st = conn.prepare(
-        "SELECT r.match_expr, a.currency FROM loan_match_rules r JOIN accounts a ON a.id = r.account_id
+        "SELECT r.account_id, r.match_expr, a.currency FROM loan_match_rules r JOIN accounts a ON a.id = r.account_id
           WHERE r.match_expr != '' AND a.kind = 'loan' AND a.archived_unix IS NULL
             AND a.deleted_ms IS NULL AND r.account_id NOT IN (SELECT account_id FROM loan_terms)",
     )?;
-    let rows: Vec<(String, String)> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    let rows: Vec<(i64, String, String)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
     Ok(rows
         .into_iter()
-        .filter_map(|(e, curr)| {
+        .filter_map(|(id, e, curr)| {
             compile_expr(&rate_match::effective(&e))
                 .ok()
                 .flatten()
-                .map(|x| (x, curr))
+                .map(|x| (id, x, curr))
         })
         .collect())
 }
@@ -670,6 +670,8 @@ pub(crate) fn merge_attached(conn: &Connection, acc_map: &HashMap<i64, i64>) -> 
     match_rule::merge_attached(conn, acc_map)?;
     rate_match::merge_attached(conn, acc_map)?;
     if !has_table(conn, "other", "loan_terms")? || !has_table(conn, "other", "loan_links")? {
+        // expressions taken over link here too
+        apply_loan_rules(conn)?;
         return Ok(());
     }
     {
@@ -990,9 +992,11 @@ impl Vault {
                 if (excluded_from.is_none() || excluded_from != account_id)
                     && same_currency(&currency, &loan_currency)
                     && c.matches_expr(expr)
-                    && !others
-                        .iter()
-                        .any(|(e, curr)| same_currency(&currency, curr) && c.matches_expr(e))
+                    && !others.iter().any(|(id, e, curr)| {
+                        Some(*id) != excluded_from
+                            && same_currency(&currency, curr)
+                            && c.matches_expr(e)
+                    })
                 {
                     ids.insert(c.id);
                 }

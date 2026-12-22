@@ -353,6 +353,30 @@ pub(super) struct HistoryInput {
 /// Months a first linked rate may follow the loan account's first own booking.
 const START_SLACK_MONTHS: i32 = 2;
 
+/// Which payments are entered extra repayments: the same amount, at most [`LATE_DAYS`] apart, the
+/// nearest one (a rate of the same amount days later is not the extra).
+fn paid_extras(payments: &[LoanPayment], extras: &[LoanExtraPayment]) -> Vec<bool> {
+    let mut hit = vec![false; payments.len()];
+    for e in extras {
+        let Some(ed) = parse_iso(&e.date) else {
+            continue;
+        };
+        let nearest = payments
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| !hit[*i] && p.amount_cents == e.amount_cents)
+            .filter_map(|(i, p)| {
+                let days = parse_iso(&p.booking_date)?.since(ed).ok()?.get_days().abs();
+                (i64::from(days) <= LATE_DAYS).then_some((days, i))
+            })
+            .min();
+        if let Some((_, i)) = nearest {
+            hit[i] = true;
+        }
+    }
+    hit
+}
+
 /// Rates per due month, the months without one and the split into interest and principal
 /// (pure, for the tests).
 pub(super) fn history_from(input: HistoryInput) -> LoanPaymentHistory {
@@ -384,22 +408,7 @@ pub(super) fn history_from(input: HistoryInput) -> LoanPaymentHistory {
         .sum();
     // A linked payment that is an entered extra repayment (same amount, at most LATE_DAYS
     // apart) is that extra, not a rate: counted once, as the extra.
-    let mut as_extra: Vec<bool> = vec![false; payments.len()];
-    for e in &extras {
-        let Some(ed) = parse_iso(&e.date) else {
-            continue;
-        };
-        let hit = payments.iter().enumerate().position(|(i, p)| {
-            !as_extra[i]
-                && p.amount_cents == e.amount_cents
-                && parse_iso(&p.booking_date)
-                    .and_then(|pd| pd.since(ed).ok())
-                    .is_some_and(|span| span.get_days().abs() <= LATE_DAYS as i32)
-        });
-        if let Some(i) = hit {
-            as_extra[i] = true;
-        }
-    }
+    let as_extra = paid_extras(&payments, &extras);
     let matched_extras: i64 = payments
         .iter()
         .zip(&as_extra)
@@ -440,6 +449,8 @@ pub(super) fn history_from(input: HistoryInput) -> LoanPaymentHistory {
         return h;
     };
     let end = end.max(first);
+    // only up to the last rate is a month without one taken as paid; a later refund brings none
+    let last_paid = last.last_key_value().map_or(first, |(m, _)| *m);
     h.first_month = month_str(first);
     // the last month with a rate; a refund after it does not move it
     h.last_month = last
@@ -464,6 +475,7 @@ pub(super) fn history_from(input: HistoryInput) -> LoanPaymentHistory {
                 }
                 *s
             }
+            None if m > last_paid => 0,
             None => {
                 h.assumed_months.push(month_str(m));
                 h.assumed_cents += rate;
@@ -502,10 +514,11 @@ pub(super) fn history_from(input: HistoryInput) -> LoanPaymentHistory {
                 let owed = b + extra_in(m);
                 b = match (principal, month_rate(*m)) {
                     (Some(p), _) => owed + p,
-                    (None, Some(r)) if r > 0 => {
+                    // forward the interest is at most the payment, and none in a month without one
+                    (None, Some(r)) if r > 0 && *pay > 0 => {
                         let num = (owed + pay) as i128 * 12_000_000;
                         let den = 12_000_000 + r as i128;
-                        ((num + den / 2) / den) as i64
+                        (((num + den / 2) / den) as i64).max(owed)
                     }
                     (None, _) => owed + pay,
                 };
@@ -555,21 +568,28 @@ pub(super) fn history_from(input: HistoryInput) -> LoanPaymentHistory {
 
 /// The rate of the latest due month with a rate (positive), for a plan without a stored payment.
 pub(super) fn last_rate(conn: &Connection, loan_id: i64) -> CoreResult<Option<i64>> {
+    let extras = extras_stored(conn, loan_id)?
+        .map(|s| s.0)
+        .unwrap_or_default();
     let h = history_from(HistoryInput {
         payments: linked_payments(conn, loan_id)?,
         original: None,
         remaining: 0,
         rate_ppm: None,
-        extras: Vec::new(),
+        extras: extras.clone(),
         balance_date: String::new(),
         start_date: String::new(),
         periods: Vec::new(),
         anchor: None,
     });
     // that month's payments net: two part payments make one rate, a refund takes one back
+    let as_extra = paid_extras(&h.payments, &extras);
     let month: i64 = h
         .payments
         .iter()
+        .zip(&as_extra)
+        .filter(|(_, extra)| !**extra)
+        .map(|(p, _)| p)
         .filter(|p| {
             due_month(&p.booking_date).map(month_str).as_deref() == Some(h.last_month.as_str())
         })
@@ -625,7 +645,15 @@ fn rate_after_label(rest: &str) -> Option<i64> {
             .trim_start_matches([',', '.'])
             .trim_start();
         let (whole, frac) = token.split_once([',', '.']).unwrap_or((token, ""));
-        let valid = (1..=2).contains(&whole.len())
+        // part of a date like 2026-02-01
+        let dash = |s: Option<char>, d: Option<char>| {
+            s == Some('-') && d.is_some_and(|c| c.is_ascii_digit())
+        };
+        let mut before = rest[..start].chars().rev();
+        let mut behind = rest[pos..].chars();
+        let in_date = dash(before.next(), before.next()) || dash(behind.next(), behind.next());
+        let valid = !in_date
+            && (1..=2).contains(&whole.len())
             && frac.len() <= 4
             && !frac.contains([',', '.'])
             && (token.len() == whole.len() || !frac.is_empty());
@@ -760,7 +788,7 @@ impl Vault {
                     "Ungültiges Datum eines früheren Zinssatzes.",
                 )));
             }
-            if !(0..=100_000_000).contains(&p.rate_ppm) {
+            if !(0..=super::MAX_RATE_PPM).contains(&p.rate_ppm) {
                 return Err(CoreError::invalid(tr("Ungültiger Zinssatz.")));
             }
         }

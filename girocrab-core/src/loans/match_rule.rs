@@ -42,18 +42,21 @@ fn stored(conn: &Connection, account_id: i64) -> CoreResult<Option<(String, i64)
 /// Hands the expression of a twin folded into its bank account on to the bank account by the
 /// rule of the merge; the twin keeps no row.
 pub(crate) fn pass_on(conn: &Connection, from: i64, to: i64) -> CoreResult<()> {
-    if let Some((expr, ms)) = stored(conn, from)?
+    let rule = stored(conn, from)?;
+    // first: with the expression on both accounts every booking would match two loans
+    conn.execute("DELETE FROM loan_match_rules WHERE account_id = ?1", [from])?;
+    if let Some((expr, ms)) = rule
         && conn.execute(TAKE_NEWER, params![to, expr, ms])? > 0
     {
         drop_rule_links(conn, to)?;
         super::apply_loan_rules(conn)?;
     }
-    conn.execute("DELETE FROM loan_match_rules WHERE account_id = ?1", [from])?;
     Ok(())
 }
 
 /// Takes over the expressions of an attached vault (`other`). An account that is a folded twin
-/// here hands its row to the bank account, as the terms do.
+/// here hands its row to the bank account, as the terms do. The caller applies the rules once
+/// the manual loans are there too: a booking two loans match must stay open.
 pub(crate) fn merge_attached(conn: &Connection, acc_map: &HashMap<i64, i64>) -> CoreResult<()> {
     if !has_table(conn, "other", "loan_match_rules")? {
         return Ok(());
@@ -62,7 +65,6 @@ pub(crate) fn merge_attached(conn: &Connection, acc_map: &HashMap<i64, i64>) -> 
         .prepare("SELECT account_id, match_expr, updated_ms FROM other.loan_match_rules")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
-    let mut changed = false;
     for (oid, expr, ms) in rows {
         if let Some(&mapped) = acc_map.get(&oid) {
             let id = crate::sync_merge::twins::folded_into(conn, mapped)?.unwrap_or(mapped);
@@ -70,12 +72,8 @@ pub(crate) fn merge_attached(conn: &Connection, acc_map: &HashMap<i64, i64>) -> 
             // expression links again (Codex 21.12.2026)
             if conn.execute(TAKE_NEWER, params![id, expr, ms])? > 0 {
                 drop_rule_links(conn, id)?;
-                changed = true;
             }
         }
-    }
-    if changed {
-        super::apply_loan_rules(conn)?;
     }
     Ok(())
 }

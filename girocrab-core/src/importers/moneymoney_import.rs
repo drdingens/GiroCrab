@@ -2831,17 +2831,26 @@ fn pick_twin(hits: &[Twin], purpose: &str, e2e: &str) -> TwinSearch {
     };
     let mut best: Vec<&Twin> = hits.iter().filter(|t| t.days == closest).collect();
     let interchangeable = |set: &[&Twin]| set.iter().all(|t| same_twin(set[0], t));
+    // several candidates of which only some without a reference are left: being the last one
+    // proves nothing, its text has to agree (Codex 22.12.2026)
+    let mut only_unnamed = false;
     if let Some(e2e) = e2e_ref(e2e) {
+        let all = best.len();
         // a candidate naming another reference is another payment, even when it is the only one
         best.retain(|t| e2e_ref(&t.e2e).is_none_or(|r| refs_same(r, e2e)));
         if best.iter().any(|t| e2e_ref(&t.e2e).is_some()) {
             best.retain(|t| e2e_ref(&t.e2e).is_some());
+        } else {
+            only_unnamed = best.len() < all;
         }
         if best.is_empty() {
             return TwinSearch::NoCandidate;
         }
     }
-    if !interchangeable(&best) && !purpose.is_empty() {
+    if only_unnamed && purpose.is_empty() {
+        return TwinSearch::Ambiguous;
+    }
+    if only_unnamed || (!interchangeable(&best) && !purpose.is_empty()) {
         best.retain(|t| {
             fold(&t.purpose) == purpose || fold(purpose_before_refs(&t.purpose)) == purpose
         });
@@ -2950,10 +2959,30 @@ fn names_compatible(row_name: &str, e: &Existing) -> bool {
     if a.is_empty() || b.is_empty() || a.contains(b.as_str()) || b.contains(a.as_str()) {
         return true;
     }
+    // words many names share say nothing about the counterparty (Codex 22.12.2026)
+    const COMMON: &[&str] = &[
+        "gmbh",
+        "ohg",
+        "mbh",
+        "ltd",
+        "inc",
+        "llc",
+        "und",
+        "der",
+        "die",
+        "das",
+        "the",
+        "and",
+        "www",
+        "com",
+        "deutschland",
+        "germany",
+        "europe",
+    ];
     let words = |s: &str| -> Vec<String> {
         s.split(|c: char| !c.is_alphanumeric())
             .map(fold)
-            .filter(|w| w.chars().count() >= 3)
+            .filter(|w| w.chars().count() >= 3 && !COMMON.contains(&w.as_str()))
             .collect()
     };
     let theirs = words(&e.name_words);
@@ -2965,7 +2994,21 @@ fn names_compatible(row_name: &str, e: &Existing) -> bool {
 fn purposes_contradict(row_purpose: &str, e: &Existing) -> bool {
     let a = fold(&purpose_without_refs(row_purpose));
     let b = e.purpose_fold.as_str();
-    !a.is_empty() && !b.is_empty() && !a.starts_with(b) && !b.starts_with(a.as_str())
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let (short, long) = if a.len() <= b.len() {
+        (a.as_str(), b)
+    } else {
+        (b, a.as_str())
+    };
+    let Some(rest) = long.strip_prefix(short) else {
+        return true;
+    };
+    // "Rechnung 17" is not "Rechnung 178" cut off; a long text may be cut within a number
+    short.chars().count() < 24
+        && short.ends_with(|c: char| c.is_ascii_digit())
+        && rest.starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// Tax lines of the first account holder: the bank's short text and the full
@@ -5022,6 +5065,48 @@ Kartenzahlung;01.01.2030;;-5,00;Bäcker;;;Brötchen;Kartenzahlung;123456;Pocket;
     }
 
     #[test]
+    fn a_longer_invoice_number_or_a_shared_legal_form_is_another_payment() {
+        let (_dir, v) = vault();
+        let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
+        {
+            let db = v.db().unwrap();
+            named_bank_row(
+                &db,
+                acc,
+                "b-1",
+                "2026-12-10",
+                -5000,
+                "Max Müller",
+                "Rechnung 17",
+            );
+            named_bank_row(
+                &db,
+                acc,
+                "b-2",
+                "2026-12-11",
+                -2000,
+                "Bäckerei Müller GmbH",
+                "Kartenzahlung",
+            );
+        }
+        let before = live(&v.db().unwrap(), acc).len();
+        import_rows(&v, acc, "10.12.2026;Müller Max;Rechnung 178;-50,00;;\n");
+        import_rows(
+            &v,
+            acc,
+            "11.12.2026;Autohaus Schmidt GmbH;Kartenzahlung;-20,00;;\n",
+        );
+        assert_eq!(live(&v.db().unwrap(), acc).len(), before + 2);
+        // the merchant itself is still found
+        import_rows(
+            &v,
+            acc,
+            "11.12.2026;Bäckerei Müller;Kartenzahlung;-20,00;;\n",
+        );
+        assert_eq!(live(&v.db().unwrap(), acc).len(), before + 2);
+    }
+
+    #[test]
     fn a_name_in_another_word_order_is_the_same() {
         let (_dir, v) = vault();
         let acc = mm_acct(&v, "01.09.2026;Arbeitgeber;Gehalt;100,00;;\n");
@@ -5410,6 +5495,17 @@ Kartenzahlung;01.01.2030;;-5,00;Bäcker;;;Brötchen;Kartenzahlung;123456;Pocket;
         assert!(matches!(
             pick_twin(&old, "", "Rechnung 102"),
             TwinSearch::Found(1)
+        ));
+        // the only row left without a reference must agree by its text (Codex 22.12.2026)
+        let mixed = [named(1, "Mitgliedsbeitrag", "A"), twin(2, "Kaution")];
+        assert!(matches!(
+            pick_twin(&mixed, &fold("Rechnung"), "B"),
+            TwinSearch::Ambiguous | TwinSearch::NoCandidate
+        ));
+        assert!(matches!(pick_twin(&mixed, "", "B"), TwinSearch::Ambiguous));
+        assert!(matches!(
+            pick_twin(&mixed, &fold("Kaution"), "B"),
+            TwinSearch::Found(2)
         ));
         let same = [named(1, "Beitrag", "E-1"), named(2, "Beitrag", "E-2")];
         assert!(matches!(pick_twin(&same, "", "E-2"), TwinSearch::Found(2)));

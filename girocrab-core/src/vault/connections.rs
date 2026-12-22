@@ -59,6 +59,26 @@ pub(crate) fn pin_key(connection_id: i64) -> String {
 /// What makes up a PSD2 session in an Enable Banking login's state.
 const PSD2_SESSION_KEYS: [&str; 4] = ["session_id", "valid_until", "accounts", "aspsp_name"];
 
+/// Whether `text` holds the words of `part` side by side, case aside ("N26" in "N26 Bank").
+fn has_words(text: &str, part: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let (text, part) = (words(text), words(part));
+    !part.is_empty() && text.windows(part.len()).any(|w| w == part.as_slice())
+}
+
+#[test]
+fn a_bank_name_is_found_by_whole_words() {
+    assert!(has_words("N26 Bank", "n26"));
+    assert!(has_words("ING-DiBa", "ING"));
+    assert!(!has_words("Example Banking", "ING"));
+    assert!(!has_words("Example Banking", " "));
+}
+
 /// The connector key of an Enable Banking login ("enablebanking" or "enablebanking:<CC>:<bank>").
 fn require_enable_banking(db: &Connection, connection_id: i64) -> CoreResult<String> {
     let connector: Option<String> = db
@@ -635,7 +655,8 @@ impl Vault {
         let other_bank = match (here, target) {
             (Some(known), _) => there.is_none_or(|t| !t.eq_ignore_ascii_case(&known)),
             (None, Some(searched)) => {
-                there.is_none_or(|t| !t.to_lowercase().contains(&searched.to_lowercase()))
+                // as whole words: "ING" is not part of "Example Banking"
+                there.is_none_or(|t| !has_words(t, &searched))
             }
             (None, None) => false,
         };
@@ -659,7 +680,12 @@ impl Vault {
                     };
                     let mine = local.iter().find(|l| {
                         let same = |k: &str| key(l, k).is_some() && key(l, k) == key(acc, k);
-                        same("ext_ref") || same("uid")
+                        // two currency wallets of one IBAN are two accounts
+                        let wallet = match (key(l, "currency"), key(acc, "currency")) {
+                            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+                            _ => true,
+                        };
+                        wallet && (same("ext_ref") || same("uid"))
                     });
                     if let Some(obj) = acc.as_object_mut() {
                         obj.insert(

@@ -207,3 +207,47 @@ fn a_cleared_expression_from_the_other_device_unlinks_here() {
     assert_eq!(row(&a, ida), Some((String::new(), 200)));
     assert!(links(&a).is_empty(), "{:?}", links(&a));
 }
+
+/// Codex review of 22.12.2026: the bank loan's rule must not claim the rates before the manual
+/// loan of the other vault, whose rule matches them too, has arrived.
+#[test]
+fn a_merge_leaves_payments_two_loans_match_open() {
+    let (a, pa) = temp_vault();
+    seed(&a);
+    a.create_manual_loan(setup("2026-07-01", 8_400_00, None, "Kreditvertrag"))
+        .unwrap();
+    let ida = offline(&a);
+    a.set_loan_match_expr(ida, "Autobank".into()).unwrap();
+    a.db()
+        .unwrap()
+        .execute("DELETE FROM loan_links", [])
+        .unwrap();
+    crate::loans::apply_loan_rules(&a.db().unwrap()).unwrap();
+    assert!(links(&a).is_empty());
+    let (b, _pb) = temp_vault();
+    merge(&b, &pa);
+    assert!(links(&b).is_empty(), "{:?}", links(&b));
+}
+
+/// The preview leaves out what saving leaves out: a payment taken off the bank loan by hand is
+/// free for the manual one.
+#[test]
+fn the_preview_minds_an_exclusion_from_the_other_loan() {
+    let (v, _d) = temp_vault();
+    seed(&v);
+    let id = offline(&v);
+    v.set_loan_match_expr(id, "Autobank".into()).unwrap();
+    v.db()
+        .unwrap()
+        .execute(
+            "UPDATE loan_links SET source = 'excluded' WHERE loan_account_id = ?1",
+            [id],
+        )
+        .unwrap();
+    let s = setup("2026-07-01", 8_400_00, None, "Kreditvertrag");
+    let preview = v.preview_manual_loan(None, s.clone(), 10).unwrap();
+    let manual = v.create_manual_loan(s).unwrap();
+    let linked = links(&v).iter().filter(|l| l.1 == manual).count();
+    assert_eq!(preview.match_count as usize, linked);
+    assert_eq!(linked, 3);
+}

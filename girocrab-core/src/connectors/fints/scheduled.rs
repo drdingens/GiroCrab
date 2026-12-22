@@ -60,9 +60,11 @@ enum Paging {
     Cut,
 }
 
-/// `code3040`: the parameters of a 3040 in the answer, if there is one.
-fn paging(code3040: Option<&[String]>) -> Paging {
+/// `code3040`: the parameters of a 3040 in the answer, if there is one; `answered`: it holds any
+/// return code. Without one it is no FinTS answer and proves no empty list.
+fn paging(code3040: Option<&[String]>, answered: bool) -> Paging {
     match code3040 {
+        None if !answered => Paging::Cut,
         None => Paging::Done,
         Some(p) => match p.first().map(|t| t.trim()).filter(|t| !t.is_empty()) {
             Some(t) => Paging::Next(t.to_string()),
@@ -103,7 +105,7 @@ impl FinTsConnector {
                     None => unreadable += 1,
                 }
             }
-            match paging(r.code("3040").map(|c| c.3.as_slice())) {
+            match paging(r.code("3040").map(|c| c.3.as_slice()), !r.codes.is_empty()) {
                 Paging::Done => return Ok((out, unreadable, true)),
                 Paging::Next(t) => touchdown = Some(t),
                 Paging::Cut => return Ok((out, unreadable, false)),
@@ -205,13 +207,15 @@ mod tests {
 
     #[test]
     fn a_3040_without_a_touchdown_point_cuts_the_list() {
-        assert_eq!(paging(None), Paging::Done);
+        assert_eq!(paging(None, true), Paging::Done);
+        // an empty body has no return code either
+        assert_eq!(paging(None, false), Paging::Cut);
         assert_eq!(
-            paging(Some(&["T42".to_string()])),
+            paging(Some(&["T42".to_string()]), true),
             Paging::Next("T42".into())
         );
-        assert_eq!(paging(Some(&[])), Paging::Cut);
-        assert_eq!(paging(Some(&[" ".to_string()])), Paging::Cut);
+        assert_eq!(paging(Some(&[]), true), Paging::Cut);
+        assert_eq!(paging(Some(&[" ".to_string()]), true), Paging::Cut);
     }
 
     #[test]

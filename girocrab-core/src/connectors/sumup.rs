@@ -306,6 +306,24 @@ fn record_bookings(
     (out, unknown)
 }
 
+/// The payments and refunds of the history. An entry on two pages (the list moved while paging)
+/// counts once; a pending attempt does not count and must not hide the payment it becomes.
+fn counted(history: &[Value]) -> CoreResult<Vec<Tx>> {
+    let mut txs = Vec::new();
+    let mut ids = HashSet::new();
+    for item in history {
+        let Some(t) = money_moved(item)? else {
+            continue;
+        };
+        let id = text(&item["id"]);
+        let key = if id.is_empty() { t.code.as_str() } else { id };
+        if ids.insert(format!("{}:{key}", t.kind)) {
+            txs.push(t);
+        }
+    }
+    Ok(txs)
+}
+
 /// Balance per currency: payments of the window less the fees and payouts of
 /// those payments, less what refunds and chargebacks took. A refund SumUp takes
 /// back from later payouts shows twice, as the refund in the history and as
@@ -557,23 +575,7 @@ impl BankConnector for SumUpConnector {
         let from = wanted.map_or(balance_from, |d| d.min(balance_from));
         let from_iso = crate::dates::iso(from);
 
-        let mut txs = Vec::new();
-        let mut ids = HashSet::new();
-        for item in self.history(cancelled, &from_iso).await? {
-            // an entry on two pages (the list moved while paging) counts once
-            let id = text(&item["id"]);
-            let key = if id.is_empty() {
-                text(&item["transaction_code"])
-            } else {
-                id
-            };
-            if !key.is_empty() && !ids.insert(format!("{}:{key}", text(&item["type"]))) {
-                continue;
-            }
-            if let Some(t) = money_moved(&item)? {
-                txs.push(t);
-            }
-        }
+        let txs = counted(&self.history(cancelled, &from_iso).await?)?;
         let recs = records(&self.payouts(cancelled, from).await?)?;
         let summaries: HashMap<String, String> = txs
             .iter()
@@ -951,6 +953,26 @@ mod tests {
         let (bookings, unknown) = record_bookings(&recs, &HashMap::new());
         assert!(bookings.is_empty());
         assert_eq!(unknown, vec!["BALANCE_DEDUCTION".to_string()]);
+    }
+
+    #[test]
+    fn an_entry_on_two_pages_counts_once_also_when_it_was_pending_before() {
+        let entry = |id: &str, status: &str| {
+            json!({"id": id, "transaction_code": format!("C{id}"), "type": "PAYMENT", "status": status,
+                "currency": "EUR", "amount": 10.0, "timestamp": "2026-12-02T10:00:00.000Z"})
+        };
+        let list = [
+            entry("1", "PENDING"),
+            entry("2", "SUCCESSFUL"),
+            entry("2", "SUCCESSFUL"),
+            entry("1", "SUCCESSFUL"),
+        ];
+        let got: Vec<String> = counted(&list)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.code)
+            .collect();
+        assert_eq!(got, ["C2", "C1"]);
     }
 
     #[test]
