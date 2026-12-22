@@ -394,6 +394,7 @@ impl BankConnector for PayPalConnector {
 fn event_label(code: &str) -> String {
     // single codes that do not fit their group's name
     let single = match code {
+        "T0402" => Some("Auszahlung an Hyperwallet"),
         "T1105" | "T1110" | "T1111" => Some("Einbehalt oder Freigabe"),
         "T1201" | "T1202" | "T1205" => Some("Erstattung oder Rückbuchung"),
         _ => None,

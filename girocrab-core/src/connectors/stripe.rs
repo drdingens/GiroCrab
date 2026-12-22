@@ -102,7 +102,8 @@ fn balances(v: &Value) -> CoreResult<BTreeMap<String, i64>> {
             return Err(incomplete());
         }
         let c = cents(amount, &currency).ok_or_else(incomplete)?;
-        *out.entry(currency).or_default() += c;
+        let total = out.entry(currency).or_default();
+        *total = total.checked_add(c).ok_or_else(incomplete)?;
     }
     Ok(out)
 }
@@ -221,7 +222,7 @@ fn bookings(t: &Value) -> CoreResult<Vec<RemoteTransaction>> {
             external_id: format!("stripe:{id}:fee"),
             booking_date: day,
             value_date: value_day,
-            amount_cents: -fee_cents,
+            amount_cents: fee_cents.checked_neg().ok_or_else(incomplete)?,
             currency,
             counterparty: COUNTERPARTY.into(),
             purpose: if who.is_empty() {
@@ -483,7 +484,7 @@ impl BankConnector for StripeConnector {
                 iban: String::new(),
                 account_number: String::new(),
                 currency,
-                kind: AccountKind::Checking,
+                kind: AccountKind::PaymentService,
                 balance_cents,
                 balance_date: super::today(),
             });

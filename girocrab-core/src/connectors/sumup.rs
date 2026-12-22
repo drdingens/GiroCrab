@@ -616,7 +616,7 @@ impl BankConnector for SumUpConnector {
                 iban: String::new(),
                 account_number: String::new(),
                 currency,
-                kind: AccountKind::Checking,
+                kind: AccountKind::PaymentService,
                 balance_cents,
                 balance_date: super::today(),
             });
